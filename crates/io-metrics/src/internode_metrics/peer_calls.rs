@@ -18,6 +18,9 @@
 //! peer's dispatch-wait histogram. The metrics collector publishes the counts periodically
 //! through [`publish_internode_peer_call_metrics`], so the per-call path takes no lock, not even
 //! the ones inside the metrics recorder.
+//!
+//! Lock order: the `PEER_CALLS` registry, then one aggregate's `channels`. An aggregate's
+//! `published_wait_buckets` is taken alone, by the publisher only.
 
 use super::{
     CLASS_LABEL, INTERNODE_DURATION_HISTOGRAM_BUCKETS_MS, INTERNODE_RPC_DISPATCH_WAIT_DURATION_MS, INTERNODE_RPC_IN_FLIGHT,
@@ -30,9 +33,10 @@ use std::time::{Duration, Instant};
 
 const WAIT_BUCKETS: usize = INTERNODE_DURATION_HISTOGRAM_BUCKETS_MS.len() + 1;
 
-/// Bounds the exported peer series across topology changes. Entries whose channels are all gone
-/// are dropped first; past the bound, new peers are still accounted but not exported.
-const PEER_CALLS_CAPACITY: usize = 512;
+/// Bounds the exported peer series across topology changes: 1,024 peers on each of the three
+/// channel classes. Entries whose channels are all gone are dropped first; past the bound, new
+/// peers are still accounted but not exported.
+const PEER_CALLS_CAPACITY: usize = 3 * 1024;
 
 /// Peer aggregates keyed by normalized peer address and channel class.
 type PeerCallsRegistry = HashMap<(String, &'static str), Arc<InternodePeerCalls>>;
@@ -195,7 +199,7 @@ impl InternodeChannelCalls {
     /// The returned [`InternodeCallInFlight`] must live as long as the call's response future;
     /// dropping it, whether the call finished or was cancelled, ends the call. The returned
     /// [`InternodeCallDispatch`] records how long the call waited once its request is first read
-    /// by the transport; dropping it unsent records nothing.
+    /// by the transport, or once the transport discards it unsent.
     pub fn start(self: &Arc<Self>, queued_at: Instant) -> (InternodeCallInFlight, InternodeCallDispatch) {
         let earlier = self.in_flight.fetch_add(1, Ordering::Relaxed);
         if earlier >= self.concurrency_limit {
@@ -237,6 +241,11 @@ impl Drop for InternodeCallInFlight {
 }
 
 /// The wait of one call between being issued and its request leaving for the peer.
+///
+/// The wait is recorded once: when [`sent`](Self::sent) is called, or when the dispatch is
+/// dropped unsent. A call whose caller gave up while it was still queued is dropped by the
+/// transport when the call reaches the head of the queue, so its wait still counts, and the
+/// longest waits are not lost when the channel is saturated.
 pub struct InternodeCallDispatch {
     peer: Arc<InternodePeerCalls>,
     queued_at: Instant,
@@ -245,6 +254,12 @@ pub struct InternodeCallDispatch {
 impl InternodeCallDispatch {
     /// Record that the transport has started sending the call's request.
     pub fn sent(self) {
+        drop(self);
+    }
+}
+
+impl Drop for InternodeCallDispatch {
+    fn drop(&mut self) {
         self.peer.record_dispatch_wait(self.queued_at.elapsed());
     }
 }
@@ -289,13 +304,16 @@ mod tests {
 
         first_dispatch.sent();
         drop(first);
-        // A call cancelled before its request was sent records no wait but still ends.
-        drop(second_dispatch);
+        assert_eq!(channel.peer().dispatch_wait_buckets().iter().sum::<u64>(), 1);
+        // A call cancelled before its request was sent still ends, and the time it spent
+        // queued still counts as dispatch wait.
         drop(second);
+        assert_eq!(channel.peer().dispatch_wait_buckets().iter().sum::<u64>(), 1);
+        drop(second_dispatch);
 
         assert_eq!(channel.in_flight(), 0);
         assert_eq!(channel.peer().in_flight(), 0);
-        assert_eq!(channel.peer().dispatch_wait_buckets().iter().sum::<u64>(), 1);
+        assert_eq!(channel.peer().dispatch_wait_buckets().iter().sum::<u64>(), 2);
     }
 
     #[test]
@@ -360,7 +378,8 @@ mod tests {
         let channel = InternodeChannelCalls::register(&peer, "control", 1);
         let (_held, dispatch) = channel.start(Instant::now());
         dispatch.sent();
-        let (_delayed, _) = channel.start(Instant::now());
+        // Still queued, so its wait is not recorded yet.
+        let (_delayed, _delayed_dispatch) = channel.start(Instant::now());
 
         let recorder = DebuggingRecorder::new();
         let snapshotter = recorder.snapshotter();

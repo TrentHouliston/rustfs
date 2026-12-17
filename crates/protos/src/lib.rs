@@ -3864,6 +3864,9 @@ pub struct InternodeChannel {
     connection_state: Option<GrpcConnectionState>,
     /// When the pending call first polled for readiness; taken by `call`.
     queued_at: Option<Instant>,
+    /// Readiness was granted and no call has consumed it yet. A later readiness poll belongs to
+    /// a new call, so it restarts the wait instead of inheriting `queued_at`.
+    ready_unconsumed: bool,
 }
 
 impl Clone for InternodeChannel {
@@ -3872,6 +3875,7 @@ impl Clone for InternodeChannel {
             channel: self.channel.clone(),
             connection_state: self.connection_state.clone(),
             queued_at: None,
+            ready_unconsumed: false,
         }
     }
 }
@@ -3882,6 +3886,7 @@ impl InternodeChannel {
             channel,
             connection_state: Some(connection_state),
             queued_at: None,
+            ready_unconsumed: false,
         }
     }
 
@@ -3890,6 +3895,7 @@ impl InternodeChannel {
             channel,
             connection_state: None,
             queued_at: None,
+            ready_unconsumed: false,
         }
     }
 
@@ -3928,14 +3934,23 @@ impl Service<HttpRequest<Body>> for InternodeChannel {
     type Future = InternodeResponseFuture;
 
     fn poll_ready(&mut self, context: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
-        if self.queued_at.is_none() && self.calls().is_some() {
+        if (self.queued_at.is_none() || self.ready_unconsumed) && self.calls().is_some() {
             self.queued_at = Some(Instant::now());
+            self.ready_unconsumed = false;
         }
-        self.channel.poll_ready(context)
+        let ready = self.channel.poll_ready(context);
+        match &ready {
+            Poll::Ready(Ok(())) => self.ready_unconsumed = true,
+            // A failed readiness ends this wait; the next call starts its own.
+            Poll::Ready(Err(_)) => self.queued_at = None,
+            Poll::Pending => {}
+        }
+        ready
     }
 
     fn call(&mut self, request: HttpRequest<Body>) -> Self::Future {
         let queued_at = self.queued_at.take();
+        self.ready_unconsumed = false;
         let Some(calls) = self.calls() else {
             return InternodeResponseFuture {
                 inner: self.channel.call(request),
@@ -3976,8 +3991,9 @@ impl Future for InternodeResponseFuture {
 }
 
 /// A request body that reports its call's dispatch wait when the transport first reads it, which
-/// happens once the call has passed the channel's queue and concurrency limit and its HTTP/2
-/// stream is open.
+/// happens once the call has passed the channel's queue and concurrency limit, its HTTP/2 stream
+/// is open and the stream has send-window capacity. A request discarded unsent reports its wait
+/// when it is dropped.
 struct DispatchObservedBody {
     inner: Body,
     dispatch: Option<InternodeCallDispatch>,
@@ -6200,6 +6216,7 @@ mod tests {
     #[tokio::test]
     async fn internode_channel_counts_calls_until_they_finish_or_are_dropped() {
         use tonic::codegen::tokio_stream::wrappers::TcpListenerStream;
+        let _test_guard = TLS02_TEST_LOCK.lock().await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind HTTP/2 test server");
@@ -6222,6 +6239,27 @@ mod tests {
         assert_eq!(status.code(), tonic::Code::Unimplemented);
         assert_eq!(calls.in_flight(), 0);
         assert_eq!(calls.peer().dispatch_wait_buckets().iter().sum::<u64>(), 1);
+
+        // Readiness granted to a call that never used it does not start the next call's wait.
+        let mut service = channel.clone();
+        std::future::poll_fn(|context| service.poll_ready(context))
+            .await
+            .expect("channel ready");
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        let status = NodeServiceClient::new(service)
+            .ping(Request::new(proto_gen::node_service::PingRequest::default()))
+            .await
+            .expect_err("the test server implements no service");
+        assert_eq!(status.code(), tonic::Code::Unimplemented);
+        let buckets = calls.peer().dispatch_wait_buckets();
+        assert_eq!(buckets.iter().sum::<u64>(), 2);
+        let over_100_ms = rustfs_io_metrics::internode_metrics::INTERNODE_DURATION_HISTOGRAM_BUCKETS_MS
+            .partition_point(|bound| *bound <= 100.0);
+        assert_eq!(
+            buckets[over_100_ms..].iter().sum::<u64>(),
+            0,
+            "the second call's wait must start at its own readiness poll, not the abandoned one"
+        );
 
         // A call whose caller stops waiting stops counting when its response future is dropped.
         let mut service = channel.clone();
