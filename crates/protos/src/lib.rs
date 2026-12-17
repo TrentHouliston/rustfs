@@ -4347,21 +4347,43 @@ fn bulk_channel_pool_size() -> usize {
     rustfs_utils::get_env_usize(rustfs_config::ENV_INTERNODE_BULK_CHANNELS, rustfs_config::DEFAULT_INTERNODE_BULK_CHANNELS).max(1)
 }
 
-/// Bounds peer-selection bookkeeping across topology changes. Evicting a cursor
-/// only resets its next slot; established channels keep their existing cache identity.
-const BULK_CHANNEL_CURSOR_CACHE_CAPACITY: usize = 512;
-// Cover the default pool and common tuning pools without allocating
-// from an arbitrarily large environment-configured pool size.
-const BULK_CHANNEL_CACHED_KEYS: usize = 4;
-static BULK_CHANNEL_CURSORS: LazyLock<BulkChannelCursors> = LazyLock::new(BulkChannelCursors::default);
-
-#[derive(Default)]
-struct BulkChannelCursors {
-    peers: StdRwLock<HashMap<String, Arc<BulkChannelCursor>>>,
+/// Number of control channels maintained per peer (>= 1), read once: it is consulted on every
+/// control RPC.
+fn control_channel_pool_size() -> usize {
+    static SIZE: LazyLock<usize> = LazyLock::new(|| {
+        rustfs_utils::get_env_usize(
+            rustfs_config::ENV_INTERNODE_CONTROL_CHANNELS,
+            rustfs_config::DEFAULT_INTERNODE_CONTROL_CHANNELS,
+        )
+        .max(1)
+    });
+    *SIZE
 }
 
-impl BulkChannelCursors {
-    fn for_peer(&self, addr: &str) -> Arc<BulkChannelCursor> {
+/// Bounds peer-selection bookkeeping across topology changes. Evicting a cursor
+/// only resets its next slot; established channels keep their existing cache identity.
+const CHANNEL_CURSOR_CACHE_CAPACITY: usize = 512;
+// Cover the default pools and common tuning pools without allocating
+// from an arbitrarily large environment-configured pool size.
+const CHANNEL_CURSOR_CACHED_KEYS: usize = 8;
+static BULK_CHANNEL_CURSORS: LazyLock<ChannelCursors> = LazyLock::new(|| ChannelCursors::new(bulk_cache_key));
+static CONTROL_CHANNEL_CURSORS: LazyLock<ChannelCursors> = LazyLock::new(|| ChannelCursors::new(control_cache_key));
+
+/// Round-robin selection over one class of per-peer channel pool.
+struct ChannelCursors {
+    peers: StdRwLock<HashMap<String, Arc<ChannelCursor>>>,
+    cache_key: fn(&str, usize) -> String,
+}
+
+impl ChannelCursors {
+    fn new(cache_key: fn(&str, usize) -> String) -> Self {
+        Self {
+            peers: StdRwLock::default(),
+            cache_key,
+        }
+    }
+
+    fn for_peer(&self, addr: &str) -> Arc<ChannelCursor> {
         let cached = self
             .peers
             .read()
@@ -4373,14 +4395,15 @@ impl BulkChannelCursors {
             if let Some(cursor) = peers.get(addr) {
                 return Arc::clone(cursor);
             }
-            if peers.len() >= BULK_CHANNEL_CURSOR_CACHE_CAPACITY
+            if peers.len() >= CHANNEL_CURSOR_CACHE_CAPACITY
                 && let Some(victim) = peers.keys().next().cloned()
             {
                 peers.remove(&victim);
             }
-            let cursor = Arc::new(BulkChannelCursor {
+            let cursor = Arc::new(ChannelCursor {
                 next: AtomicUsize::new(0),
-                keys: std::array::from_fn(|index| bulk_cache_key(addr, index)),
+                cache_key: self.cache_key,
+                keys: std::array::from_fn(|index| (self.cache_key)(addr, index)),
             });
             peers.insert(addr.to_owned(), Arc::clone(&cursor));
             cursor
@@ -4388,12 +4411,13 @@ impl BulkChannelCursors {
     }
 }
 
-struct BulkChannelCursor {
+struct ChannelCursor {
     next: AtomicUsize,
-    keys: [String; BULK_CHANNEL_CACHED_KEYS],
+    cache_key: fn(&str, usize) -> String,
+    keys: [String; CHANNEL_CURSOR_CACHED_KEYS],
 }
 
-impl BulkChannelCursor {
+impl ChannelCursor {
     fn next(&self, pool_size: usize) -> usize {
         self.next.fetch_add(1, Ordering::Relaxed) % pool_size
     }
@@ -4401,8 +4425,19 @@ impl BulkChannelCursor {
     fn cache_key(&self, addr: &str, index: usize) -> Cow<'_, str> {
         match self.keys.get(index) {
             Some(key) => Cow::Borrowed(key),
-            None => Cow::Owned(bulk_cache_key(addr, index)),
+            None => Cow::Owned((self.cache_key)(addr, index)),
         }
+    }
+}
+
+/// Connection-cache key for the `idx`-th control channel to `addr`. The first control channel
+/// keeps the legacy key, the bare `addr`; the NUL separator keeps the others from colliding
+/// with it or with bulk keys.
+fn control_cache_key(addr: &str, idx: usize) -> String {
+    if idx == 0 {
+        addr.to_owned()
+    } else {
+        format!("{addr}\u{0}control\u{0}{idx}")
     }
 }
 
@@ -4563,10 +4598,18 @@ pub async fn get_internode_channel_for_class(addr: &str, class: ChannelClass) ->
     let deadline = tokio::time::Instant::now() + internode_connect_timeout();
     tokio::time::timeout_at(deadline, async {
         if class == ChannelClass::Control || !channel_isolation_enabled() {
-            if let Some(channel) = cached_channel_for_tls_generation(addr, addr).await {
+            let pool_size = control_channel_pool_size();
+            let cursor;
+            let cache_key = if pool_size == 1 {
+                Cow::Borrowed(addr)
+            } else {
+                cursor = CONTROL_CHANNEL_CURSORS.for_peer(addr);
+                cursor.cache_key(addr, cursor.next(pool_size))
+            };
+            if let Some(channel) = cached_channel_for_tls_generation(addr, &cache_key).await {
                 return Ok(channel);
             }
-            return build_channel_until(addr, addr, deadline, Some(internode_rpc_timeout())).await;
+            return build_channel_until(addr, &cache_key, deadline, Some(internode_rpc_timeout())).await;
         }
 
         let pool_size = bulk_channel_pool_size();
@@ -4584,15 +4627,15 @@ pub async fn get_internode_channel_for_class(addr: &str, class: ChannelClass) ->
 
 /// Prewarms every cached channel used by a peer and channel class.
 ///
-/// Control prewarm performs one dial. When isolation is enabled, bulk prewarm
-/// fills the configured per-peer pool so the first large RPC does not pay a
-/// connection setup cost. With isolation disabled, bulk resolves to the
-/// existing control cache and keeps the legacy connection count.
+/// Control prewarm fills the configured control pool. When isolation is enabled,
+/// bulk prewarm fills the configured per-peer bulk pool so the first large RPC
+/// does not pay a connection setup cost. With isolation disabled, bulk resolves
+/// to the control pool.
 pub async fn prewarm_channel_class(addr: &str, class: ChannelClass) -> Result<(), Box<dyn Error>> {
     let count = if class == ChannelClass::Bulk && channel_isolation_enabled() {
         bulk_channel_pool_size()
     } else {
-        1
+        control_channel_pool_size()
     };
 
     for _ in 0..count {
@@ -5202,7 +5245,9 @@ pub async fn evict_failed_connection_with_reason(
         ConnectionEvictionLogLevel::Warn => ConnectionEvictionLogLevel::Info,
         level => level,
     };
-    evict_cached_channel_for_reason(addr, cache_log_level, Some(reason)).await;
+    // Round-robin selection means the caller cannot know which control channel failed, so the
+    // whole control pool goes, as a single control channel did.
+    evict_control_channels(addr, control_channel_pool_size(), cache_log_level, reason).await;
     evict_cached_channel_for_reason(&staged_verify_cache_key(addr), cache_log_level, Some(reason)).await;
 
     // An RPC-triggered eviction is a peer-failure signal; feed it into the online/offline state so
@@ -5227,6 +5272,17 @@ pub async fn evict_failed_connection_with_reason(
             let cache_key = bulk_cache_key(addr, idx);
             evict_cached_channel_for_reason(&cache_key, cache_log_level, Some(reason)).await;
         }
+    }
+}
+
+async fn evict_control_channels(
+    addr: &str,
+    pool_size: usize,
+    log_level: ConnectionEvictionLogLevel,
+    reason: ChannelRebuildReason,
+) {
+    for idx in 0..pool_size.max(1) {
+        evict_cached_channel_for_reason(&control_cache_key(addr, idx), log_level, Some(reason)).await;
     }
 }
 
@@ -6413,6 +6469,97 @@ mod tests {
         clear_channel_rebuild(addr, ChannelRebuildReason::TransportFailure);
     }
 
+    #[test]
+    fn control_pool_keeps_the_legacy_key_first_and_distinct_keys_after_it() {
+        let addr = "http://peer.example:9000";
+        assert_eq!(control_cache_key(addr, 0), addr, "the first control channel keeps the legacy cache key");
+        let keys: Vec<_> = (0..4).map(|idx| control_cache_key(addr, idx)).collect();
+        for (idx, key) in keys.iter().enumerate() {
+            assert_eq!(keys.iter().filter(|other| *other == key).count(), 1, "control key {idx} is unique");
+            assert_ne!(*key, bulk_cache_key(addr, idx), "control and bulk keys never collide");
+            assert_eq!(channel_cache_class(addr, key), "control");
+            assert!(
+                !key.strip_prefix(addr).is_some_and(|suffix| suffix.starts_with("\0bulk\0")),
+                "control pool members get control transport settings"
+            );
+        }
+    }
+
+    #[test]
+    fn control_round_robin_visits_every_pool_member_in_turn() {
+        let cursors = ChannelCursors::new(control_cache_key);
+        let addr = "http://round-robin.example:9000";
+        let cursor = cursors.for_peer(addr);
+        let picked: Vec<_> = (0..6).map(|_| cursor.cache_key(addr, cursor.next(3)).into_owned()).collect();
+        let expected: Vec<_> = [0, 1, 2, 0, 1, 2]
+            .into_iter()
+            .map(|idx| control_cache_key(addr, idx))
+            .collect();
+        assert_eq!(picked, expected);
+    }
+
+    #[tokio::test]
+    async fn evicting_a_peer_drops_every_control_pool_member() {
+        let _test_guard = TLS02_TEST_LOCK.lock().await;
+        let addr = "http://evict-control-pool-test:9000";
+        for idx in 0..3 {
+            cache_connection(control_cache_key(addr, idx), Endpoint::from_static("http://127.0.0.1:1").connect_lazy()).await;
+        }
+        evict_control_channels(addr, 3, ConnectionEvictionLogLevel::Debug, ChannelRebuildReason::TransportFailure).await;
+        for idx in 0..3 {
+            let key = control_cache_key(addr, idx);
+            assert!(!rustfs_common::has_cached_connection(&key).await, "control channel {idx} is evicted");
+            clear_channel_rebuild(&key, ChannelRebuildReason::TransportFailure);
+        }
+    }
+
+    #[tokio::test]
+    async fn control_pool_members_are_separate_connections_reporting_to_one_peer() {
+        use tonic::codegen::tokio_stream::{StreamExt, wrappers::TcpListenerStream};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind HTTP/2 test server");
+        let addr = format!("http://{}", listener.local_addr().expect("test server address"));
+        let accepted = Arc::new(AtomicUsize::new(0));
+        let counter = accepted.clone();
+        let incoming = TcpListenerStream::new(listener).map(move |stream| {
+            if stream.is_ok() {
+                counter.fetch_add(1, Ordering::SeqCst);
+            }
+            stream
+        });
+        let server = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_routes(tonic::service::Routes::default())
+                .serve_with_incoming(incoming)
+                .await
+        });
+        let keys = [control_cache_key(&addr, 0), control_cache_key(&addr, 1)];
+        let mut channels = Vec::new();
+        for key in &keys {
+            let channel = build_channel(&addr, key).await.expect("real HTTP/2 dial");
+            let mut client = NodeServiceClient::new(channel.clone());
+            let status = client
+                .ping(Request::new(proto_gen::node_service::PingRequest::default()))
+                .await
+                .expect_err("the test server implements no service");
+            assert_eq!(status.code(), tonic::Code::Unimplemented);
+            channels.push(channel);
+        }
+        let first = channels[0].calls().cloned().expect("call accounting");
+        let second = channels[1].calls().cloned().expect("call accounting");
+        assert!(!Arc::ptr_eq(&first, &second), "each pool member counts its own calls");
+        assert!(Arc::ptr_eq(first.peer(), second.peer()), "pool members report to one peer aggregate");
+        assert_eq!(first.peer().dispatch_wait_buckets().iter().sum::<u64>(), 2);
+        assert_eq!(accepted.load(Ordering::SeqCst), 2, "each pool member owns its own connection");
+
+        for key in &keys {
+            evict_connection_with_log_level(key, ConnectionEvictionLogLevel::Debug).await;
+        }
+        server.abort();
+        let _ = server.await;
+    }
+
     #[tokio::test]
     async fn evict_failed_connection_lock_timeout_preserves_isolated_bulk_channels() {
         let _test_guard = TLS02_TEST_LOCK.lock().await;
@@ -6855,7 +7002,7 @@ mod tests {
 
     #[test]
     fn bulk_round_robin_is_independent_for_interleaved_peers() {
-        let cursors = BulkChannelCursors::default();
+        let cursors = ChannelCursors::new(bulk_cache_key);
         for round in 0..12 {
             for peer in ["peer-a", "peer-b"] {
                 assert_eq!(cursors.for_peer(peer).next(2), round % 2, "each peer must use both slots");
@@ -6865,7 +7012,7 @@ mod tests {
 
     #[test]
     fn bulk_round_robin_balances_concurrent_acquisitions() {
-        let cursors = Arc::new(BulkChannelCursors::default());
+        let cursors = Arc::new(ChannelCursors::new(bulk_cache_key));
         let tasks = (0..8)
             .map(|_| {
                 let cursors = Arc::clone(&cursors);
@@ -6893,22 +7040,22 @@ mod tests {
 
     #[test]
     fn bulk_round_robin_bounds_retired_peer_bookkeeping() {
-        let cursors = BulkChannelCursors::default();
-        for index in 0..BULK_CHANNEL_CURSOR_CACHE_CAPACITY * 3 {
+        let cursors = ChannelCursors::new(bulk_cache_key);
+        for index in 0..CHANNEL_CURSOR_CACHE_CAPACITY * 3 {
             assert_eq!(cursors.for_peer(&format!("peer-{index}")).next(2), 0);
         }
-        assert_eq!(cursors.peers.read().expect("cursor cache").len(), BULK_CHANNEL_CURSOR_CACHE_CAPACITY);
+        assert_eq!(cursors.peers.read().expect("cursor cache").len(), CHANNEL_CURSOR_CACHE_CAPACITY);
         assert_eq!(cursors.for_peer("current-peer").next(2), 0);
         assert_eq!(cursors.for_peer("current-peer").next(2), 1);
     }
 
     #[test]
     fn bulk_pool_hits_borrow_stable_keys_and_large_pools_remain_bounded() {
-        let cursors = BulkChannelCursors::default();
+        let cursors = ChannelCursors::new(bulk_cache_key);
         let peer = cursors.for_peer("https://peer.example:9000");
         let same_peer = cursors.for_peer("https://peer.example:9000");
         assert!(Arc::ptr_eq(&peer, &same_peer));
-        for index in 0..BULK_CHANNEL_CACHED_KEYS {
+        for index in 0..CHANNEL_CURSOR_CACHED_KEYS {
             let first = peer.cache_key("https://peer.example:9000", index);
             let second = same_peer.cache_key("https://peer.example:9000", index);
             assert!(matches!(first, Cow::Borrowed(_)));
@@ -6918,7 +7065,7 @@ mod tests {
         let key = peer.cache_key("https://peer.example:9000", usize::MAX - 1);
         assert!(matches!(key, Cow::Owned(_)));
         assert_eq!(key, bulk_cache_key("https://peer.example:9000", usize::MAX - 1));
-        assert_eq!(peer.keys.len(), BULK_CHANNEL_CACHED_KEYS);
+        assert_eq!(peer.keys.len(), CHANNEL_CURSOR_CACHED_KEYS);
         for (sequence, size) in [1, 2, 4, usize::MAX, 2].into_iter().enumerate() {
             assert_eq!(peer.next(size), sequence % size, "pool changes preserve the peer's selection sequence");
         }

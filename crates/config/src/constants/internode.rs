@@ -331,6 +331,17 @@ const _: () = assert!(DEFAULT_INTERNODE_CHANNEL_ISOLATION);
 pub const ENV_INTERNODE_BULK_CHANNELS: &str = "RUSTFS_INTERNODE_BULK_CHANNELS";
 pub const DEFAULT_INTERNODE_BULK_CHANNELS: usize = 4;
 
+/// Number of control channels maintained per peer.
+///
+/// Every internode RPC other than the bulk transfers above (metadata reads and writes, renames,
+/// locks, health checks) goes over the per-peer control channel. A tonic `Channel` is one HTTP/2
+/// connection whose streams share one lock and one connection task, so a busy peer pair can
+/// spend its time on that connection rather than on the RPCs. Calls are round-robined over this
+/// many connections. Defaults to 1 (one shared connection); clamped to at least 1. Read once at
+/// startup.
+pub const ENV_INTERNODE_CONTROL_CHANNELS: &str = "RUSTFS_INTERNODE_CONTROL_CHANNELS";
+pub const DEFAULT_INTERNODE_CONTROL_CHANNELS: usize = 1;
+
 /// Optional receive-window overrides for isolated bulk channels. When unset, inherit the
 /// corresponding `RUSTFS_INTERNODE_RPC_HTTP2_*` setting. Zero selects the library default.
 pub const ENV_INTERNODE_BULK_HTTP2_STREAM_WINDOW_SIZE: &str = "RUSTFS_INTERNODE_BULK_HTTP2_STREAM_WINDOW_SIZE";
@@ -560,6 +571,8 @@ mod tests {
         assert_eq!(DEFAULT_INTERNODE_BULK_BODY_WAIT_TIMEOUT_MS, 1_000);
         assert_eq!(ENV_INTERNODE_CHANNEL_ISOLATION, "RUSTFS_INTERNODE_CHANNEL_ISOLATION");
         assert_eq!(ENV_INTERNODE_BULK_CHANNELS, "RUSTFS_INTERNODE_BULK_CHANNELS");
+        assert_eq!(ENV_INTERNODE_CONTROL_CHANNELS, "RUSTFS_INTERNODE_CONTROL_CHANNELS");
+        assert_eq!(DEFAULT_INTERNODE_CONTROL_CHANNELS, 1);
         assert_eq!(ENV_INTERNODE_BULK_BODY_CONCURRENCY_LIMIT, "RUSTFS_INTERNODE_BULK_BODY_CONCURRENCY_LIMIT");
         assert_eq!(ENV_INTERNODE_BULK_BODY_WAIT_TIMEOUT_MS, "RUSTFS_INTERNODE_BULK_BODY_WAIT_TIMEOUT_MS");
     }

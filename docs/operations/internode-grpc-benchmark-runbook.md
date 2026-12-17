@@ -59,6 +59,7 @@ Run **before** at the baseline column and **after** at the enabled column, every
 | P0 msg limit | `RUSTFS_INTERNODE_RPC_MAX_MESSAGE_SIZE` | `4194304` (tonic default) | unset (RustFS default, see `rustfs/src/server/http.rs`) |
 | P1 isolation | `RUSTFS_INTERNODE_CHANNEL_ISOLATION` | `false` (default) | `true` |
 | P1 bulk pool | `RUSTFS_INTERNODE_BULK_CHANNELS` | unset | `2` |
+| P1 control pool | `RUSTFS_INTERNODE_CONTROL_CHANNELS` | unset (`1`) | `4`; compare `rustfs_system_network_internode_rpc_dispatch_wait_duration_ms{class="control"}` and CPU per request |
 | P2 msgpack-only | `RUSTFS_INTERNODE_RPC_MSGPACK_ONLY` + `RUSTFS_INTERNODE_RPC_MSGPACK_ONLY_FLEET_CONFIRMED` | both `false` (default) | per the convergence runbook |
 | P2 inline-data renames | `RUSTFS_INTERNODE_RPC_INLINE_DATA_BINARY` | `false` (default), pinned in `before` and `rollback` | unset in `request-only`, `canary` and `after`. Enable separately only with confirmed connection affinity. Fleet confirmation takes precedence. |
 | P2 per-peer msgpack | `RUSTFS_INTERNODE_RPC_MSGPACK_ONLY` + `RUSTFS_INTERNODE_RPC_MSGPACK_PEER_CAPABILITY` | both `false` (default), with `RUSTFS_INTERNODE_RPC_INLINE_DATA_BINARY=false` | both `true`, fleet confirmation `false`, stable direct/affine peer connections only |
