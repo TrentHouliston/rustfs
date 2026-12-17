@@ -85,8 +85,13 @@ rg -qx '# \(cluster defaults — no overrides needed for this stage/phase\)' "$P
 rg -qx 'export RUSTFS_INTERNODE_CHANNEL_ISOLATION=false' "$P1_BEFORE_ENV"
 rg -qx 'export RUSTFS_INTERNODE_CHANNEL_ISOLATION=true' "$P1_AFTER_ENV"
 rg -qx 'export RUSTFS_INTERNODE_BULK_CHANNELS=2' "$P1_AFTER_ENV"
+rg -qx 'export RUSTFS_INTERNODE_CONTROL_CHANNELS=4' "$P1_AFTER_ENV"
 if rg -q 'export RUSTFS_INTERNODE_BULK_CHANNELS=' "$P1_BEFORE_ENV"; then
   echo "p1 before should not pin an explicit bulk channel count" >&2
+  exit 1
+fi
+if rg -q 'export RUSTFS_INTERNODE_CONTROL_CHANNELS=' "$P1_BEFORE_ENV"; then
+  echo "p1 before should not pin an explicit control channel count" >&2
   exit 1
 fi
 
@@ -116,15 +121,17 @@ echo "internode grpc A/B bench env tests passed"
   export RUSTFS_INTERNODE_BULK_CONCURRENCY_LIMIT=1
   export RUSTFS_INTERNODE_BULK_BODY_CONCURRENCY_LIMIT=1
   export RUSTFS_INTERNODE_BULK_BODY_WAIT_TIMEOUT_MS=25
+  export RUSTFS_INTERNODE_CONTROL_CHANNELS=8
   # shellcheck source=/dev/null
   source "$P1_AFTER_ENV"
-  [[ "$RUSTFS_INTERNODE_CHANNEL_ISOLATION" == true ]]
+  [[ "$RUSTFS_INTERNODE_CHANNEL_ISOLATION" == true && "$RUSTFS_INTERNODE_CONTROL_CHANNELS" == 4 ]]
   [[ -z "${RUSTFS_INTERNODE_BULK_HTTP2_CONN_WINDOW_SIZE+x}" && -z "${RUSTFS_INTERNODE_BULK_CONCURRENCY_LIMIT+x}" ]]
   [[ -z "${RUSTFS_INTERNODE_BULK_BODY_CONCURRENCY_LIMIT+x}" ]]
   [[ -z "${RUSTFS_INTERNODE_BULK_BODY_WAIT_TIMEOUT_MS+x}" ]]
   # shellcheck source=/dev/null
   source "$P1_BEFORE_ENV"
   [[ "$RUSTFS_INTERNODE_CHANNEL_ISOLATION" == false && -z "${RUSTFS_INTERNODE_BULK_CHANNELS+x}" ]]
+  [[ -z "${RUSTFS_INTERNODE_CONTROL_CHANNELS+x}" ]] || { echo "P1 baseline retained RUSTFS_INTERNODE_CONTROL_CHANNELS" >&2; exit 1; }
   # shellcheck source=/dev/null
   source "$P3_AFTER_ENV"
   [[ "$RUSTFS_INTERNODE_OFFLINE_REPROBE_SECS" == 5 ]]

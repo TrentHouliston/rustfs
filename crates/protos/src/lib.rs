@@ -113,7 +113,10 @@ pub const DEFAULT_GRPC_SERVER_MESSAGE_LEN: usize = 100 * 1024 * 1024;
 /// It is used to identify HTTPS URLs.
 /// Default value: https://
 const RUSTFS_HTTPS_PREFIX: &str = "https://";
-const TLS_GENERATION_CACHE_MAX_SIZE: usize = 512;
+/// Peers whose every cached channel keeps its TLS generation entry. Each peer holds one entry per
+/// control and bulk pool member plus its staged-verify and delete-recovery channels.
+const TLS_GENERATION_CACHE_PEERS: usize = 512;
+const TLS_GENERATION_CACHE_KEYS_OUTSIDE_POOLS: usize = 2;
 const INTERNODE_RPC_MSGPACK_ONLY_CACHE_UNSET: u8 = 0;
 const INTERNODE_RPC_MSGPACK_ONLY_CACHE_FALSE: u8 = 1;
 const INTERNODE_RPC_MSGPACK_ONLY_CACHE_TRUE: u8 = 2;
@@ -160,13 +163,34 @@ static INTERNODE_RPC_MSGPACK_ONLY_CACHE: AtomicU8 = AtomicU8::new(INTERNODE_RPC_
 static INTERNODE_RPC_MSGPACK_PEER_CAPABILITY_CACHE: AtomicU8 = AtomicU8::new(INTERNODE_RPC_MSGPACK_ONLY_CACHE_UNSET);
 static INTERNODE_RPC_INLINE_DATA_BINARY_CACHE: AtomicU8 = AtomicU8::new(INTERNODE_RPC_MSGPACK_ONLY_CACHE_UNSET);
 
+/// Bound of the TLS generation cache for the given per-peer pool sizes. Evicting a live entry
+/// turns that channel's next cache hit into a redial, so the bound covers every channel of
+/// [`TLS_GENERATION_CACHE_PEERS`] peers.
+fn tls_generation_cache_capacity(control_pool_size: usize, bulk_pool_size: usize) -> usize {
+    TLS_GENERATION_CACHE_PEERS.saturating_mul(
+        control_pool_size
+            .saturating_add(bulk_pool_size)
+            .saturating_add(TLS_GENERATION_CACHE_KEYS_OUTSIDE_POOLS),
+    )
+}
+
 fn enforce_tls_generation_cache_bound(generation_cache: &mut HashMap<String, u64>, generation: u64, addr: &str) {
-    if generation_cache.len() < TLS_GENERATION_CACHE_MAX_SIZE || generation_cache.contains_key(addr) {
+    let capacity = tls_generation_cache_capacity(control_channel_pool_size(), bulk_channel_pool_size());
+    enforce_tls_generation_cache_capacity(generation_cache, generation, addr, capacity);
+}
+
+fn enforce_tls_generation_cache_capacity(
+    generation_cache: &mut HashMap<String, u64>,
+    generation: u64,
+    addr: &str,
+    capacity: usize,
+) {
+    if generation_cache.len() < capacity || generation_cache.contains_key(addr) {
         return;
     }
 
     generation_cache.retain(|_, g| *g == generation);
-    if generation_cache.len() >= TLS_GENERATION_CACHE_MAX_SIZE
+    if generation_cache.len() >= capacity
         && let Some(victim) = generation_cache.keys().next().cloned()
     {
         generation_cache.remove(&victim);
@@ -4347,17 +4371,20 @@ fn bulk_channel_pool_size() -> usize {
     rustfs_utils::get_env_usize(rustfs_config::ENV_INTERNODE_BULK_CHANNELS, rustfs_config::DEFAULT_INTERNODE_BULK_CHANNELS).max(1)
 }
 
-/// Number of control channels maintained per peer (>= 1), read once: it is consulted on every
-/// control RPC.
+/// Number of control channels maintained per peer, read once: it is consulted on every control
+/// RPC.
 fn control_channel_pool_size() -> usize {
     static SIZE: LazyLock<usize> = LazyLock::new(|| {
-        rustfs_utils::get_env_usize(
+        clamp_control_channel_pool_size(rustfs_utils::get_env_usize(
             rustfs_config::ENV_INTERNODE_CONTROL_CHANNELS,
             rustfs_config::DEFAULT_INTERNODE_CONTROL_CHANNELS,
-        )
-        .max(1)
+        ))
     });
     *SIZE
+}
+
+fn clamp_control_channel_pool_size(configured: usize) -> usize {
+    configured.clamp(1, rustfs_config::MAX_INTERNODE_CONTROL_CHANNELS)
 }
 
 /// Bounds peer-selection bookkeeping across topology changes. Evicting a cursor
@@ -4598,18 +4625,7 @@ pub async fn get_internode_channel_for_class(addr: &str, class: ChannelClass) ->
     let deadline = tokio::time::Instant::now() + internode_connect_timeout();
     tokio::time::timeout_at(deadline, async {
         if class == ChannelClass::Control || !channel_isolation_enabled() {
-            let pool_size = control_channel_pool_size();
-            let cursor;
-            let cache_key = if pool_size == 1 {
-                Cow::Borrowed(addr)
-            } else {
-                cursor = CONTROL_CHANNEL_CURSORS.for_peer(addr);
-                cursor.cache_key(addr, cursor.next(pool_size))
-            };
-            if let Some(channel) = cached_channel_for_tls_generation(addr, &cache_key).await {
-                return Ok(channel);
-            }
-            return build_channel_until(addr, &cache_key, deadline, Some(internode_rpc_timeout())).await;
+            return get_control_channel_until(addr, control_channel_pool_size(), deadline).await;
         }
 
         let pool_size = bulk_channel_pool_size();
@@ -4625,6 +4641,26 @@ pub async fn get_internode_channel_for_class(addr: &str, class: ChannelClass) ->
     .map_err(channel_acquisition_timeout)?
 }
 
+/// Acquire the next of `pool_size` control channels to `addr` in round-robin order. With one
+/// channel the selection takes no cursor and the channel keeps the legacy cache key.
+async fn get_control_channel_until(
+    addr: &str,
+    pool_size: usize,
+    deadline: tokio::time::Instant,
+) -> Result<InternodeChannel, Box<dyn Error>> {
+    let cursor;
+    let cache_key = if pool_size <= 1 {
+        Cow::Borrowed(addr)
+    } else {
+        cursor = CONTROL_CHANNEL_CURSORS.for_peer(addr);
+        cursor.cache_key(addr, cursor.next(pool_size))
+    };
+    if let Some(channel) = cached_channel_for_tls_generation(addr, &cache_key).await {
+        return Ok(channel);
+    }
+    build_channel_until(addr, &cache_key, deadline, Some(internode_rpc_timeout())).await
+}
+
 /// Prewarms every cached channel used by a peer and channel class.
 ///
 /// Control prewarm fills the configured control pool. When isolation is enabled,
@@ -4632,14 +4668,31 @@ pub async fn get_internode_channel_for_class(addr: &str, class: ChannelClass) ->
 /// does not pay a connection setup cost. With isolation disabled, bulk resolves
 /// to the control pool.
 pub async fn prewarm_channel_class(addr: &str, class: ChannelClass) -> Result<(), Box<dyn Error>> {
-    let count = if class == ChannelClass::Bulk && channel_isolation_enabled() {
-        bulk_channel_pool_size()
+    let keys: Vec<String> = if class == ChannelClass::Bulk && channel_isolation_enabled() {
+        (0..bulk_channel_pool_size()).map(|idx| bulk_cache_key(addr, idx)).collect()
     } else {
-        control_channel_pool_size()
+        (0..control_channel_pool_size())
+            .map(|idx| control_cache_key(addr, idx))
+            .collect()
     };
+    prewarm_cache_keys(addr, &keys).await
+}
 
-    for _ in 0..count {
-        get_channel_for_class(addr, class).await?;
+/// Opens every listed channel to `addr` that is not cached yet. Members are named by index, so
+/// round-robin traffic running at the same time cannot make prewarm skip one.
+async fn prewarm_cache_keys(addr: &str, keys: &[String]) -> Result<(), Box<dyn Error>> {
+    for key in keys {
+        let deadline = tokio::time::Instant::now() + internode_connect_timeout();
+        tokio::time::timeout_at(deadline, async {
+            if cached_channel_for_tls_generation(addr, key).await.is_some() {
+                return Ok(());
+            }
+            build_channel_until(addr, key, deadline, Some(internode_rpc_timeout()))
+                .await
+                .map(|_| ())
+        })
+        .await
+        .map_err(channel_acquisition_timeout)??;
     }
     Ok(())
 }
@@ -5212,6 +5265,15 @@ pub async fn evict_failed_connection_with_reason(
     reason: ChannelRebuildReason,
     log_level: ConnectionEvictionLogLevel,
 ) {
+    evict_failed_connection_with_control_pool(addr, reason, log_level, control_channel_pool_size()).await;
+}
+
+async fn evict_failed_connection_with_control_pool(
+    addr: &str,
+    reason: ChannelRebuildReason,
+    log_level: ConnectionEvictionLogLevel,
+    control_pool_size: usize,
+) {
     if let EvictionLogDecision::Emit { suppressed } = record_eviction_log(addr, reason) {
         match log_level {
             ConnectionEvictionLogLevel::Warn => {
@@ -5247,7 +5309,7 @@ pub async fn evict_failed_connection_with_reason(
     };
     // Round-robin selection means the caller cannot know which control channel failed, so the
     // whole control pool goes, as a single control channel did.
-    evict_control_channels(addr, control_channel_pool_size(), cache_log_level, reason).await;
+    evict_control_channels(addr, control_pool_size, cache_log_level, reason).await;
     evict_cached_channel_for_reason(&staged_verify_cache_key(addr), cache_log_level, Some(reason)).await;
 
     // An RPC-triggered eviction is a peer-failure signal; feed it into the online/offline state so
@@ -6445,13 +6507,44 @@ mod tests {
 
     #[test]
     fn enforce_tls_generation_cache_bound_evicts_when_retained_entries_still_full() {
+        let capacity = tls_generation_cache_capacity(control_channel_pool_size(), bulk_channel_pool_size());
         let mut cache = HashMap::new();
-        for i in 0..TLS_GENERATION_CACHE_MAX_SIZE {
+        for i in 0..capacity {
             cache.insert(format!("node-{i}"), 42);
         }
 
         enforce_tls_generation_cache_bound(&mut cache, 42, "new-node");
-        assert_eq!(cache.len(), TLS_GENERATION_CACHE_MAX_SIZE - 1);
+        assert_eq!(cache.len(), capacity - 1);
+    }
+
+    #[test]
+    fn tls_generation_cache_keeps_every_channel_of_its_peers_with_pooled_control_channels() {
+        let (control_pool, bulk_pool) = (4, 4);
+        let capacity = tls_generation_cache_capacity(control_pool, bulk_pool);
+        let mut cache = HashMap::new();
+        for peer in 0..TLS_GENERATION_CACHE_PEERS {
+            let addr = format!("https://node-{peer}:9000");
+            let keys = (0..control_pool)
+                .map(|idx| control_cache_key(&addr, idx))
+                .chain((0..bulk_pool).map(|idx| bulk_cache_key(&addr, idx)))
+                .chain([staged_verify_cache_key(&addr), format!("delete-recovery:30000:{addr}")]);
+            for key in keys {
+                enforce_tls_generation_cache_capacity(&mut cache, 7, &key, capacity);
+                cache.insert(key, 7);
+            }
+        }
+        assert_eq!(
+            cache.len(),
+            TLS_GENERATION_CACHE_PEERS * (control_pool + bulk_pool + 2),
+            "no live channel of a bounded peer set loses its generation entry"
+        );
+    }
+
+    #[test]
+    fn control_pool_size_is_clamped_to_a_usable_range() {
+        assert_eq!(clamp_control_channel_pool_size(0), 1);
+        assert_eq!(clamp_control_channel_pool_size(4), 4);
+        assert_eq!(clamp_control_channel_pool_size(10_000), rustfs_config::MAX_INTERNODE_CONTROL_CHANNELS);
     }
 
     #[tokio::test]
@@ -6505,10 +6598,17 @@ mod tests {
         for idx in 0..3 {
             cache_connection(control_cache_key(addr, idx), Endpoint::from_static("http://127.0.0.1:1").connect_lazy()).await;
         }
-        evict_control_channels(addr, 3, ConnectionEvictionLogLevel::Debug, ChannelRebuildReason::TransportFailure).await;
+        evict_failed_connection_with_control_pool(
+            addr,
+            ChannelRebuildReason::TransportFailure,
+            ConnectionEvictionLogLevel::Debug,
+            3,
+        )
+        .await;
         for idx in 0..3 {
             let key = control_cache_key(addr, idx);
             assert!(!rustfs_common::has_cached_connection(&key).await, "control channel {idx} is evicted");
+            assert_eq!(pending_channel_rebuild(&key), Some(ChannelRebuildReason::TransportFailure));
             clear_channel_rebuild(&key, ChannelRebuildReason::TransportFailure);
         }
     }
@@ -6516,6 +6616,7 @@ mod tests {
     #[tokio::test]
     async fn control_pool_members_are_separate_connections_reporting_to_one_peer() {
         use tonic::codegen::tokio_stream::{StreamExt, wrappers::TcpListenerStream};
+        let _test_guard = TLS02_TEST_LOCK.lock().await;
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind HTTP/2 test server");
@@ -6535,23 +6636,30 @@ mod tests {
                 .await
         });
         let keys = [control_cache_key(&addr, 0), control_cache_key(&addr, 1)];
-        let mut channels = Vec::new();
-        for key in &keys {
-            let channel = build_channel(&addr, key).await.expect("real HTTP/2 dial");
-            let mut client = NodeServiceClient::new(channel.clone());
-            let status = client
+        prewarm_cache_keys(&addr, &keys).await.expect("prewarm the control pool");
+        assert_eq!(accepted.load(Ordering::SeqCst), 2, "prewarm opens one connection per pool member");
+        prewarm_cache_keys(&addr, &keys).await.expect("prewarm a warm pool");
+        assert_eq!(accepted.load(Ordering::SeqCst), 2, "prewarm reuses cached pool members");
+
+        let mut calls = Vec::new();
+        for _ in 0..4 {
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            let channel = get_control_channel_until(&addr, keys.len(), deadline)
+                .await
+                .expect("pooled control channel");
+            calls.push(channel.calls().cloned().expect("call accounting"));
+            let status = NodeServiceClient::new(channel)
                 .ping(Request::new(proto_gen::node_service::PingRequest::default()))
                 .await
                 .expect_err("the test server implements no service");
             assert_eq!(status.code(), tonic::Code::Unimplemented);
-            channels.push(channel);
         }
-        let first = channels[0].calls().cloned().expect("call accounting");
-        let second = channels[1].calls().cloned().expect("call accounting");
-        assert!(!Arc::ptr_eq(&first, &second), "each pool member counts its own calls");
-        assert!(Arc::ptr_eq(first.peer(), second.peer()), "pool members report to one peer aggregate");
-        assert_eq!(first.peer().dispatch_wait_buckets().iter().sum::<u64>(), 2);
-        assert_eq!(accepted.load(Ordering::SeqCst), 2, "each pool member owns its own connection");
+        assert!(!Arc::ptr_eq(&calls[0], &calls[1]), "consecutive calls use different pool members");
+        assert!(Arc::ptr_eq(&calls[0], &calls[2]), "round robin returns to the first member");
+        assert!(Arc::ptr_eq(&calls[1], &calls[3]), "round robin returns to the second member");
+        assert!(Arc::ptr_eq(calls[0].peer(), calls[1].peer()), "pool members report to one peer aggregate");
+        assert_eq!(calls[0].peer().dispatch_wait_buckets().iter().sum::<u64>(), 4);
+        assert_eq!(accepted.load(Ordering::SeqCst), 2, "selection reuses the cached pool members");
 
         for key in &keys {
             evict_connection_with_log_level(key, ConnectionEvictionLogLevel::Debug).await;
