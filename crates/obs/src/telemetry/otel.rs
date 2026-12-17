@@ -64,6 +64,9 @@ use rustfs_config::{
     APP_NAME, DEFAULT_LOG_KEEP_FILES, DEFAULT_LOG_ROTATION_TIME, DEFAULT_OBS_LOGS_EXPORT_ENABLED,
     DEFAULT_OBS_METRICS_EXPORT_ENABLED, DEFAULT_OBS_TRACES_EXPORT_ENABLED, METER_INTERVAL, SAMPLE_RATIO,
 };
+use rustfs_io_metrics::internode_metrics::{
+    INTERNODE_DURATION_HISTOGRAM_BUCKETS_MS as INTERNODE_DURATION_HISTOGRAM_BUCKETS, INTERNODE_DURATION_HISTOGRAM_METRICS,
+};
 use std::collections::HashMap;
 use std::{fs, io::IsTerminal, path::Path, time::Duration};
 use tracing::{info, warn};
@@ -120,16 +123,8 @@ const DEFAULT_RUSTFS_SECONDS_HISTOGRAM_BUCKETS: &[f64] = &[
     0.00005, 0.0001, 0.00025, 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 10.0, 30.0, 60.0,
 ];
 
-const INTERNODE_DURATION_HISTOGRAM_METRICS: &[&str] = &[
-    "rustfs_system_network_internode_operation_duration_ms",
-    "rustfs_system_network_internode_operation_server_duration_ms",
-    "rustfs_system_network_internode_bulk_body_wait_duration_ms",
-];
-// Internode instruments record milliseconds, including sub-millisecond control RPCs.
-const INTERNODE_DURATION_HISTOGRAM_BUCKETS: &[f64] = &[
-    0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 7.5, 10.0, 15.0, 20.0, 30.0, 50.0, 75.0, 100.0, 250.0,
-    500.0, 1000.0, 2500.0, 5000.0, 10000.0, 30000.0, 60000.0, 120000.0,
-];
+// Internode instruments record milliseconds, including sub-millisecond control RPCs; their
+// boundaries live with the instruments in `rustfs_io_metrics::internode_metrics`.
 
 // Powers of four from 256 B to 64 GiB for any `rustfs_*_bytes` histogram, so object,
 // request, and buffer sizes do not all land in the `+Inf` bucket of the SDK default

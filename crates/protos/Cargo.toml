@@ -77,6 +77,7 @@ tonic-prost = { workspace = true }
 tonic-prost-build = { workspace = true, optional = true }
 hyper = { workspace = true, optional = true, features = ["tracing"] }
 hyper-util = { workspace = true, features = ["client-legacy", "tokio"] }
+http-body = { workspace = true }
 tokio = { workspace = true, features = ["sync", "fs", "rt-multi-thread"] }
 tracing = { workspace = true }
 serde = { workspace = true }

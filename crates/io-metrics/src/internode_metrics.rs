@@ -414,6 +414,8 @@ pub fn record_read_version_request_by_caller(
 const OPERATION_LABEL: &str = "operation";
 const BACKEND_LABEL: &str = "backend";
 const SERVER_LABEL: &str = "server";
+const PEER_LABEL: &str = "peer";
+const CLASS_LABEL: &str = "class";
 const CLASSIFICATION_LABEL: &str = "classification";
 const STAGE_LABEL: &str = "stage";
 const DOMINANT_ERROR_LABEL: &str = "dominant_error";
@@ -440,6 +442,30 @@ const INTERNODE_BULK_BODY_WAIT_DURATION_MS: &str = "rustfs_system_network_intern
 const INTERNODE_BULK_BODY_WAITERS: &str = "rustfs_system_network_internode_bulk_body_waiters";
 const INTERNODE_BULK_BODY_ACTIVE: &str = "rustfs_system_network_internode_bulk_body_active";
 const INTERNODE_BULK_BODY_ADMISSIONS_TOTAL: &str = "rustfs_system_network_internode_bulk_body_admissions_total";
+const INTERNODE_RPC_IN_FLIGHT: &str = "rustfs_system_network_internode_rpc_in_flight";
+const INTERNODE_RPC_DISPATCH_WAIT_DURATION_MS: &str = "rustfs_system_network_internode_rpc_dispatch_wait_duration_ms";
+const INTERNODE_RPC_LIMIT_DELAYED_TOTAL: &str = "rustfs_system_network_internode_rpc_limit_delayed_total";
+
+/// Histogram boundaries, in milliseconds, of the internode duration instruments, including
+/// sub-millisecond control RPCs. The exporter's histogram views use these boundaries, and the
+/// lock-free dispatch-wait histogram counts samples into the same buckets.
+pub const INTERNODE_DURATION_HISTOGRAM_BUCKETS_MS: &[f64] = &[
+    0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0, 5.0, 7.5, 10.0, 15.0, 20.0, 30.0, 50.0, 75.0, 100.0, 250.0,
+    500.0, 1000.0, 2500.0, 5000.0, 10000.0, 30000.0, 60000.0, 120000.0,
+];
+
+/// Internode duration histograms that use [`INTERNODE_DURATION_HISTOGRAM_BUCKETS_MS`].
+pub const INTERNODE_DURATION_HISTOGRAM_METRICS: &[&str] = &[
+    INTERNODE_OPERATION_DURATION_MS,
+    INTERNODE_OPERATION_SERVER_DURATION_MS,
+    INTERNODE_BULK_BODY_WAIT_DURATION_MS,
+    INTERNODE_RPC_DISPATCH_WAIT_DURATION_MS,
+];
+
+mod peer_calls;
+pub use peer_calls::{
+    InternodeCallDispatch, InternodeCallInFlight, InternodeChannelCalls, InternodePeerCalls, publish_internode_peer_call_metrics,
+};
 const INTERNODE_OPERATION_STAGE_DURATION_MS: &str = "rustfs_system_network_internode_operation_stage_duration_ms";
 const INTERNODE_OPERATION_CLASSIFIED_ERRORS_TOTAL: &str = "rustfs_system_network_internode_operation_classified_errors_total";
 const INTERNODE_OPERATION_RETRIES_TOTAL: &str = "rustfs_system_network_internode_operation_retries_total";
@@ -493,7 +519,8 @@ pub struct InternodeOperationMetricDescriptor {
 const SERVER_OPERATION_BACKEND_LABELS: &[&str] = &[SERVER_LABEL, OPERATION_LABEL, BACKEND_LABEL];
 const SERVER_OPERATION_BACKEND_SIDE_LABELS: &[&str] = &[SERVER_LABEL, OPERATION_LABEL, BACKEND_LABEL, "side"];
 const SERVER_OPERATION_BACKEND_OUTCOME_LABELS: &[&str] = &[SERVER_LABEL, OPERATION_LABEL, BACKEND_LABEL, "outcome"];
-const SERVER_CLASS_REASON_OUTCOME_LABELS: &[&str] = &[SERVER_LABEL, "class", REASON_LABEL, "outcome"];
+const SERVER_CLASS_REASON_OUTCOME_LABELS: &[&str] = &[SERVER_LABEL, CLASS_LABEL, REASON_LABEL, "outcome"];
+const SERVER_PEER_CLASS_LABELS: &[&str] = &[SERVER_LABEL, PEER_LABEL, CLASS_LABEL];
 const SERVER_OUTCOME_LABELS: &[&str] = &[SERVER_LABEL, "outcome"];
 const SERVER_OPERATION_BACKEND_CLASSIFICATION_LABELS: &[&str] =
     &[SERVER_LABEL, OPERATION_LABEL, BACKEND_LABEL, CLASSIFICATION_LABEL];
@@ -626,6 +653,18 @@ pub const INTERNODE_OPERATION_METRICS: &[InternodeOperationMetricDescriptor] = &
     InternodeOperationMetricDescriptor {
         name: INTERNODE_BULK_BODY_ADMISSIONS_TOTAL,
         labels: SERVER_OUTCOME_LABELS,
+    },
+    InternodeOperationMetricDescriptor {
+        name: INTERNODE_RPC_IN_FLIGHT,
+        labels: SERVER_PEER_CLASS_LABELS,
+    },
+    InternodeOperationMetricDescriptor {
+        name: INTERNODE_RPC_DISPATCH_WAIT_DURATION_MS,
+        labels: SERVER_PEER_CLASS_LABELS,
+    },
+    InternodeOperationMetricDescriptor {
+        name: INTERNODE_RPC_LIMIT_DELAYED_TOTAL,
+        labels: SERVER_PEER_CLASS_LABELS,
     },
 ];
 
@@ -2323,7 +2362,7 @@ mod tests {
 
     #[test]
     fn operation_metric_descriptors_include_backend_and_operation_labels() {
-        assert_eq!(INTERNODE_OPERATION_METRICS.len(), 30);
+        assert_eq!(INTERNODE_OPERATION_METRICS.len(), 33);
         assert_eq!(INTERNODE_OPERATION_METRICS[23].name, INTERNODE_RPC_ACTIVE);
         assert_eq!(INTERNODE_OPERATION_METRICS[23].labels, SERVER_OPERATION_BACKEND_SIDE_LABELS);
         assert_eq!(INTERNODE_OPERATION_METRICS[24].name, INTERNODE_RPC_COMPLETIONS_TOTAL);
@@ -2338,6 +2377,14 @@ mod tests {
         assert_eq!(INTERNODE_OPERATION_METRICS[28].labels, SERVER_LABELS);
         assert_eq!(INTERNODE_OPERATION_METRICS[29].name, INTERNODE_BULK_BODY_ADMISSIONS_TOTAL);
         assert_eq!(INTERNODE_OPERATION_METRICS[29].labels, SERVER_OUTCOME_LABELS);
+        assert_eq!(INTERNODE_OPERATION_METRICS[30].name, INTERNODE_RPC_IN_FLIGHT);
+        assert_eq!(INTERNODE_OPERATION_METRICS[31].name, INTERNODE_RPC_DISPATCH_WAIT_DURATION_MS);
+        assert_eq!(INTERNODE_OPERATION_METRICS[32].name, INTERNODE_RPC_LIMIT_DELAYED_TOTAL);
+        assert!(
+            INTERNODE_OPERATION_METRICS[30..]
+                .iter()
+                .all(|descriptor| descriptor.labels == SERVER_PEER_CLASS_LABELS)
+        );
         for metric in &INTERNODE_OPERATION_METRICS[..6] {
             assert_eq!(metric.labels, &[SERVER_LABEL, OPERATION_LABEL, BACKEND_LABEL]);
         }

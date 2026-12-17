@@ -10867,6 +10867,7 @@ version = "1.1.0"
 dependencies = [
  "arc-swap",
  "metrics 0.25.1",
+ "rustfs-io-metrics",
  "smallvec",
  "thiserror 2.0.21",
  "tokio",
@@ -12116,6 +12117,7 @@ name = "rustfs-protos"
 version = "1.1.0"
 dependencies = [
  "flatbuffers 26.12.11",
+ "http-body",
  "hyper",
  "hyper-util",
  "prost 0.14.6",

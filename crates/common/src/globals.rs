@@ -13,9 +13,10 @@
 // limitations under the License.
 
 use arc_swap::ArcSwap;
+use rustfs_io_metrics::internode_metrics::InternodeChannelCalls;
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock};
+use std::sync::{Arc, LazyLock, OnceLock};
 use tokio::sync::RwLock;
 use tonic::transport::Channel;
 
@@ -31,6 +32,7 @@ struct GrpcConnectionStateInner {
     channel_id: u64,
     generation: AtomicU64,
     closed_generation: AtomicU64,
+    calls: OnceLock<Arc<InternodeChannelCalls>>,
 }
 
 /// Lock-free identity and physical-connection generation shared by every clone of one gRPC channel.
@@ -50,7 +52,18 @@ impl GrpcConnectionState {
             channel_id: next_nonzero_id(&NEXT_GRPC_CHANNEL_ID),
             generation: AtomicU64::new(0),
             closed_generation: AtomicU64::new(0),
+            calls: OnceLock::new(),
         }))
+    }
+
+    /// Attach the accounting of calls issued on this channel. Only the first attachment is kept.
+    pub fn attach_calls(&self, calls: Arc<InternodeChannelCalls>) {
+        let _ = self.0.calls.set(calls);
+    }
+
+    /// The accounting of calls issued on this channel, if the channel's builder attached one.
+    pub fn calls(&self) -> Option<&Arc<InternodeChannelCalls>> {
+        self.0.calls.get()
     }
 
     /// Publish a successfully opened physical transport before tonic makes it request-ready.

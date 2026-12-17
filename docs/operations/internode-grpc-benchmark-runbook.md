@@ -90,9 +90,14 @@ Internode clients retain up to 8,192 locally reset streams per connection so lat
 | `rustfs_system_network_internode_bulk_body_{waiters,active}` | work waiting for or holding complete bulk-unary admission |
 | `rustfs_system_network_internode_bulk_body_wait_duration_ms` | time spent before a complete bulk-unary attempt enters tonic |
 | `rustfs_system_network_internode_bulk_body_admissions_total{outcome}` | admitted attempts and waits cancelled by an outer deadline |
+| `rustfs_system_network_internode_rpc_in_flight{peer,class}` | gRPC calls issued to a peer over control, bulk or recovery channels whose response headers have not arrived, including calls queued behind a channel's concurrency limit |
+| `rustfs_system_network_internode_rpc_dispatch_wait_duration_ms{peer,class}` | time from a call first waiting for its channel until the transport starts sending its request: channel queue, concurrency limit, reconnect and HTTP/2 stream opening |
+| `rustfs_system_network_internode_rpc_limit_delayed_total{peer,class}` | calls issued while their connection already had as many calls in flight as its concurrency limit |
 | `rustfs_system_network_internode_msgpack_json_decode_total{direction,message,codec}`, `..._msgpack_json_fallback_total`, `..._msgpack_json_decode_error_total` | P2 gate inputs |
 | `rustfs_cluster_servers_offline_total` | offline detection correctness (P3 bypass) |
 | lock p99 (lock metrics, needs `RUSTFS_OBJECT_LOCK_DIAG_ENABLE=true`) | P1 head-of-line-blocking win |
+
+The three per-peer call metrics update only atomics on the call path; the internode network collector publishes them once per system metrics interval, so the in-flight gauge is a sample and wait samples reach the histogram in batches.
 
 Verify `RUSTFS_OBS_METRICS_EXPORT_ENABLED=true` and that the Collector exports the intended node/process identities. The client `success` outcome denotes an `Ok` tonic exchange. Interpret payload-level success using the returned operation result and operation error counters. RPC duration buckets use milliseconds and resolve sub-millisecond samples; object-lock duration buckets use seconds. The active-client metric counts the complete measured unary future, while tonic's transport concurrency limit ends when its HTTP response future completes. The two counts have different lifetimes. `BatchReadVersion` traffic requires the batch gate, such as `RUSTFS_GET_METADATA_READ_VERSION_COALESCE=on` on compatible peers; verify actual batch request counts and keep that setting identical across A/B legs.
 

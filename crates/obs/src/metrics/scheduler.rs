@@ -2338,6 +2338,7 @@ pub fn init_metrics_runtime(token: CancellationToken) {
                                     report_metrics(&metrics);
                                 }
                             }
+                            rustfs_io_metrics::internode_metrics::publish_internode_peer_call_metrics();
                         },
                     ).await;
                 }

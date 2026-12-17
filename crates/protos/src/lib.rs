@@ -30,6 +30,7 @@ use rustfs_common::{
 };
 #[cfg(test)]
 use rustfs_common::{cache_connection, evict_connection_with_log_level};
+use rustfs_io_metrics::internode_metrics::{InternodeCallDispatch, InternodeCallInFlight, InternodeChannelCalls};
 use std::{
     borrow::Cow,
     collections::HashMap,
@@ -3854,10 +3855,25 @@ pub enum ChannelClass {
 }
 
 /// A cached tonic channel paired with the physical transport generation used by its clones.
-#[derive(Clone)]
+///
+/// When the channel carries call accounting, every call is counted in flight until its response
+/// future completes or is dropped, and the time from the caller first polling for readiness until
+/// the transport starts sending the request is recorded as the call's dispatch wait.
 pub struct InternodeChannel {
     channel: Channel,
     connection_state: Option<GrpcConnectionState>,
+    /// When the pending call first polled for readiness; taken by `call`.
+    queued_at: Option<Instant>,
+}
+
+impl Clone for InternodeChannel {
+    fn clone(&self) -> Self {
+        Self {
+            channel: self.channel.clone(),
+            connection_state: self.connection_state.clone(),
+            queued_at: None,
+        }
+    }
 }
 
 impl InternodeChannel {
@@ -3865,6 +3881,7 @@ impl InternodeChannel {
         Self {
             channel,
             connection_state: Some(connection_state),
+            queued_at: None,
         }
     }
 
@@ -3872,7 +3889,12 @@ impl InternodeChannel {
         Self {
             channel,
             connection_state: None,
+            queued_at: None,
         }
+    }
+
+    fn calls(&self) -> Option<&Arc<InternodeChannelCalls>> {
+        self.connection_state.as_ref().and_then(GrpcConnectionState::calls)
     }
 
     /// Return the shared state used to observe this channel's physical reconnects.
@@ -3903,14 +3925,84 @@ impl std::fmt::Debug for InternodeChannel {
 impl Service<HttpRequest<Body>> for InternodeChannel {
     type Response = <Channel as Service<HttpRequest<Body>>>::Response;
     type Error = <Channel as Service<HttpRequest<Body>>>::Error;
-    type Future = <Channel as Service<HttpRequest<Body>>>::Future;
+    type Future = InternodeResponseFuture;
 
     fn poll_ready(&mut self, context: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        if self.queued_at.is_none() && self.calls().is_some() {
+            self.queued_at = Some(Instant::now());
+        }
         self.channel.poll_ready(context)
     }
 
     fn call(&mut self, request: HttpRequest<Body>) -> Self::Future {
-        self.channel.call(request)
+        let queued_at = self.queued_at.take();
+        let Some(calls) = self.calls() else {
+            return InternodeResponseFuture {
+                inner: self.channel.call(request),
+                _in_flight: None,
+            };
+        };
+        let (in_flight, dispatch) = calls.start(queued_at.unwrap_or_else(Instant::now));
+        let request = request.map(|body| {
+            Body::new(DispatchObservedBody {
+                inner: body,
+                dispatch: Some(dispatch),
+            })
+        });
+        InternodeResponseFuture {
+            inner: self.channel.call(request),
+            _in_flight: Some(in_flight),
+        }
+    }
+}
+
+/// The response of an internode call, which keeps the call counted in flight until it resolves
+/// or is dropped.
+pub struct InternodeResponseFuture {
+    inner: <Channel as Service<HttpRequest<Body>>>::Future,
+    _in_flight: Option<InternodeCallInFlight>,
+}
+
+impl Future for InternodeResponseFuture {
+    type Output = <<Channel as Service<HttpRequest<Body>>>::Future as Future>::Output;
+
+    fn poll(mut self: Pin<&mut Self>, context: &mut Context<'_>) -> Poll<Self::Output> {
+        let output = std::task::ready!(Pin::new(&mut self.inner).poll(context));
+        // Like the transport's own concurrency limit, the call stops counting once the response
+        // headers arrive; the body is read after this.
+        self._in_flight = None;
+        Poll::Ready(output)
+    }
+}
+
+/// A request body that reports its call's dispatch wait when the transport first reads it, which
+/// happens once the call has passed the channel's queue and concurrency limit and its HTTP/2
+/// stream is open.
+struct DispatchObservedBody {
+    inner: Body,
+    dispatch: Option<InternodeCallDispatch>,
+}
+
+impl http_body::Body for DispatchObservedBody {
+    type Data = <Body as http_body::Body>::Data;
+    type Error = <Body as http_body::Body>::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        if let Some(dispatch) = self.dispatch.take() {
+            dispatch.sent();
+        }
+        Pin::new(&mut self.inner).poll_frame(context)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
     }
 }
 
@@ -4880,6 +4972,11 @@ async fn prepare_dial(dial_addr: &str, cache_key: &str, rpc_timeout: Option<Dura
     // Mirror Endpoint's default HttpConnector options so generation observation does not change
     // TCP behavior or the per-address connect deadline.
     let connection_state = GrpcConnectionState::new();
+    connection_state.attach_calls(InternodeChannelCalls::register(
+        dial_addr,
+        channel_cache_class(dial_addr, cache_key),
+        concurrency_limit,
+    ));
     let mut tcp_connector = HttpConnector::new();
     tcp_connector.enforce_http(false);
     tcp_connector.set_connect_timeout(Some(connect_timeout));
@@ -6098,6 +6195,48 @@ mod tests {
         let _ = server.await;
         assert_eq!(connections, 2, "TLS02_INVARIANT 32 misses per control/bulk key dial once each");
         assert_eq!(dial_failures, 0, "successful coalesced dials keep the error counter flat");
+    }
+
+    #[tokio::test]
+    async fn internode_channel_counts_calls_until_they_finish_or_are_dropped() {
+        use tonic::codegen::tokio_stream::wrappers::TcpListenerStream;
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind HTTP/2 test server");
+        let addr = format!("http://{}", listener.local_addr().expect("test server address"));
+        let server = tokio::spawn(async move {
+            tonic::transport::Server::builder()
+                .add_routes(tonic::service::Routes::default())
+                .serve_with_incoming(TcpListenerStream::new(listener))
+                .await
+        });
+        let channel = build_channel(&addr, &addr).await.expect("real HTTP/2 dial");
+        let calls = channel.calls().cloned().expect("dialed channels carry call accounting");
+
+        // A finished call stops counting and records the wait before its request was sent.
+        let mut client = NodeServiceClient::new(channel.clone());
+        let status = client
+            .ping(Request::new(proto_gen::node_service::PingRequest::default()))
+            .await
+            .expect_err("the test server implements no service");
+        assert_eq!(status.code(), tonic::Code::Unimplemented);
+        assert_eq!(calls.in_flight(), 0);
+        assert_eq!(calls.peer().dispatch_wait_buckets().iter().sum::<u64>(), 1);
+
+        // A call whose caller stops waiting stops counting when its response future is dropped.
+        let mut service = channel.clone();
+        std::future::poll_fn(|context| service.poll_ready(context))
+            .await
+            .expect("channel ready");
+        let pending = service.call(HttpRequest::new(Body::empty()));
+        assert_eq!(calls.in_flight(), 1);
+        drop(pending);
+        assert_eq!(calls.in_flight(), 0);
+        assert_eq!(calls.peer().limit_delayed_total(), 0);
+
+        evict_connection_with_log_level(&addr, ConnectionEvictionLogLevel::Debug).await;
+        server.abort();
+        let _ = server.await;
     }
 
     #[tokio::test]
