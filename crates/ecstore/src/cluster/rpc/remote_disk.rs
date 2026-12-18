@@ -17148,6 +17148,133 @@ mod tests {
         accept_task.abort();
     }
 
+    /// A batched item keeps the drive's own metadata timeout: an item its
+    /// batch never answers fails with Timeout at that deadline.
+    #[tokio::test]
+    #[serial]
+    async fn batched_read_version_times_out_an_unanswered_item_at_the_metadata_deadline() {
+        runtime_sources::ensure_test_rpc_secret();
+        let Some((base_addr, accept_task)) = spawn_stalled_grpc_peer().await else {
+            return;
+        };
+        let remote_disk = remote_disk_for_addr(&base_addr).await;
+        temp_env::async_with_vars(
+            [
+                (rustfs_config::ENV_DRIVE_METADATA_TIMEOUT_SECS, Some("1")),
+                (rustfs_config::ENV_DRIVE_MAX_TIMEOUT_DURATION, Some("10")),
+            ],
+            async {
+                let started = time::Instant::now();
+                let err = tokio::time::timeout(
+                    Duration::from_secs(5),
+                    remote_disk.read_version_from_batch(std::future::pending(), "bucket", "object", "", &ReadOptions::default()),
+                )
+                .await
+                .expect("an unanswered batched item must use the metadata deadline")
+                .expect_err("an unanswered batched item must fail");
+                assert!(matches!(err, DiskError::Timeout), "expected the metadata deadline to fire, got {err:?}");
+                assert!(started.elapsed() >= Duration::from_millis(900));
+                assert!(started.elapsed() < Duration::from_secs(2));
+            },
+        )
+        .await;
+        remote_disk.cancel_token.cancel();
+        accept_task.abort();
+    }
+
+    /// An item whose batch failed before it answered falls back to the unary
+    /// RPC within the rest of its budget, not a fresh one.
+    #[tokio::test]
+    #[serial]
+    async fn batched_read_version_falls_back_to_unary_within_the_remaining_budget() {
+        runtime_sources::ensure_test_rpc_secret();
+        let Some((base_addr, accept_task)) = spawn_stalled_grpc_peer().await else {
+            return;
+        };
+        let remote_disk = remote_disk_for_addr(&base_addr).await;
+        let metrics = rustfs_io_metrics::internode_metrics::global_internode_metrics();
+        let previous_stage_metrics = rustfs_io_metrics::get_stage_metrics_enabled();
+        metrics.reset_for_test();
+        rustfs_io_metrics::set_get_stage_metrics_enabled(true);
+        temp_env::async_with_vars(
+            [
+                (rustfs_config::ENV_DRIVE_METADATA_TIMEOUT_SECS, Some("2")),
+                (rustfs_config::ENV_DRIVE_MAX_TIMEOUT_DURATION, Some("10")),
+            ],
+            async {
+                let failed_batch = async {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    BatchedReadVersion::Unavailable(DiskError::other("stream reset"))
+                };
+                let started = time::Instant::now();
+                let err = tokio::time::timeout(
+                    Duration::from_secs(6),
+                    remote_disk.read_version_from_batch(failed_batch, "bucket", "object", "", &ReadOptions::default()),
+                )
+                .await
+                .expect("the unary fallback must stay within the item's budget")
+                .expect_err("the stalled peer must fail the unary fallback");
+                assert!(matches!(err, DiskError::Timeout), "expected the item's deadline to fire, got {err:?}");
+                assert!(started.elapsed() >= Duration::from_millis(1900));
+                assert!(started.elapsed() < Duration::from_millis(2900), "fallback must not restart the budget");
+            },
+        )
+        .await;
+        rustfs_io_metrics::set_get_stage_metrics_enabled(previous_stage_metrics);
+        assert!(
+            metrics.snapshot().outgoing_requests_total >= 1,
+            "the failed batch item must be retried with the unary ReadVersion RPC"
+        );
+        metrics.reset_for_test();
+        remote_disk.cancel_token.cancel();
+        accept_task.abort();
+    }
+
+    /// The answer the batch delivered for an item is returned as the unary
+    /// reply would be, without another RPC.
+    #[tokio::test]
+    #[serial]
+    async fn batched_read_version_returns_the_item_answer() {
+        runtime_sources::ensure_test_rpc_secret();
+        let Some((base_addr, accept_task)) = spawn_stalled_grpc_peer().await else {
+            return;
+        };
+        let remote_disk = remote_disk_for_addr(&base_addr).await;
+        let answered = FileInfo {
+            name: "object".to_owned(),
+            ..Default::default()
+        };
+        let reply = tokio::time::timeout(
+            Duration::from_secs(1),
+            remote_disk.read_version_from_batch(
+                std::future::ready(BatchedReadVersion::Reply(Box::new(Ok(answered)))),
+                "bucket",
+                "object",
+                "",
+                &ReadOptions::default(),
+            ),
+        )
+        .await
+        .expect("a delivered answer must not wait on the stalled peer")
+        .expect("a delivered FileInfo is returned");
+        assert_eq!(reply.name, "object");
+        let rejected = tokio::time::timeout(
+            Duration::from_secs(1),
+            remote_disk.read_version_from_batch(
+                std::future::ready(BatchedReadVersion::Rejected(DiskError::FileNotFound)),
+                "bucket",
+                "object",
+                "",
+                &ReadOptions::default(),
+            ),
+        )
+        .await
+        .expect("a delivered error must not wait on the stalled peer");
+        assert!(matches!(rejected, Err(DiskError::FileNotFound)), "got {rejected:?}");
+        remote_disk.cancel_token.cancel();
+        accept_task.abort();
+    }
+
     #[tokio::test]
     async fn delete_volume_bounds_the_wait_on_a_stalled_peer() {
         runtime_sources::ensure_test_rpc_secret();

@@ -901,7 +901,7 @@ pub struct ReadVersionsItem {
     pub version_id: ::prost::alloc::string::String,
 }
 #[allow(clippy::all)]
-#[derive(Clone, PartialEq, Eq, Hash, ::prost::Message)]
+#[derive(Clone, PartialEq, ::prost::Message)]
 pub struct ReadVersionsRequest {
     #[prost(message, repeated, tag = "1")]
     pub items: ::prost::alloc::vec::Vec<ReadVersionsItem>,

@@ -47,6 +47,15 @@ const DEFAULT_RUSTFS_METADATA_READ_PEER_BATCH: bool = true;
 /// A server needs at least this many of a sweep's drives for a batch to save a call.
 const MIN_BATCH_ITEMS: usize = 2;
 
+const METRIC_METADATA_READ_PEER_BATCH_TOTAL: &str = "rustfs_metadata_read_peer_batch_total";
+
+/// Counts batch outcomes: `started`, then `completed`, or the failure that sent
+/// the batch's unanswered items to the unary RPC (`unsupported`,
+/// `start_failed`, `timeout`, `stream_failed`, `protocol_error`).
+fn record_peer_batch_event(event: &'static str) {
+    metrics::counter!(METRIC_METADATA_READ_PEER_BATCH_TOTAL, "event" => event).increment(1);
+}
+
 type Senders = SmallVec<[Option<oneshot::Sender<BatchedReadVersion>>; MAX_ERASURE_SET_DRIVE_COUNT]>;
 
 fn peer_batch_enabled() -> bool {
@@ -139,7 +148,7 @@ pub(in crate::set_disk) async fn plan_peer_read_batches(
 
     struct Group<'a> {
         server: &'a str,
-        members: SmallVec<[usize; MAX_ERASURE_SET_DRIVE_COUNT]>,
+        members: SmallVec<[(usize, &'a DiskStore); MAX_ERASURE_SET_DRIVE_COUNT]>,
     }
     let mut groups = SmallVec::<[Group<'_>; 4]>::new();
     for &index in candidates {
@@ -150,10 +159,10 @@ pub(in crate::set_disk) async fn plan_peer_read_batches(
             continue;
         };
         match groups.iter_mut().find(|group| group.server == server) {
-            Some(group) => group.members.push(index),
+            Some(group) => group.members.push((index, disk)),
             None => groups.push(Group {
                 server,
-                members: smallvec::smallvec![index],
+                members: smallvec::smallvec![(index, disk)],
             }),
         }
     }
@@ -162,10 +171,13 @@ pub(in crate::set_disk) async fn plan_peer_read_batches(
         let mut items = Vec::with_capacity(group.members.len());
         let mut senders = Senders::new();
         let mut receivers = SmallVec::<[_; MAX_ERASURE_SET_DRIVE_COUNT]>::new();
-        for (item_index, &disk_index) in group.members.iter().enumerate() {
-            let disk = disks[disk_index].as_ref().expect("planned drives are present");
+        for (item_index, &(disk_index, disk)) in group.members.iter().enumerate() {
+            // A set has at most MAX_ERASURE_SET_DRIVE_COUNT drives, so every index fits.
+            let Ok(item_index) = u32::try_from(item_index) else {
+                break;
+            };
             items.push(ReadVersionsItem {
-                item_index: item_index as u32,
+                item_index,
                 disk: batch_disk_ref(disk).await,
                 volume: bucket.to_owned(),
                 path: object.to_owned(),
@@ -175,7 +187,7 @@ pub(in crate::set_disk) async fn plan_peer_read_batches(
             senders.push(Some(tx));
             receivers.push((disk_index, rx));
         }
-        let representative = disks[group.members[0]].clone().expect("planned drives are present");
+        let representative = Arc::clone(group.members[0].1);
         let task = tokio::spawn(crate::cluster::rpc::with_captured_request_id(drive_peer_read_batch(
             representative,
             items,
@@ -225,8 +237,17 @@ async fn drive_peer_read_batch(representative: DiskStore, items: Vec<ReadVersion
         _ => Err(DiskError::Unexpected),
     };
     match started {
-        Ok(stream) => route_read_versions_stream(stream, &mut senders, deadline).await,
-        Err(error) => fail_remaining(&mut senders, &error),
+        Ok(stream) => {
+            record_peer_batch_event("started");
+            route_read_versions_stream(stream, &mut senders, deadline).await;
+        }
+        Err(error) => {
+            record_peer_batch_event(match error {
+                DiskError::UnsupportedDisk => "unsupported",
+                _ => "start_failed",
+            });
+            fail_remaining(&mut senders, &error);
+        }
     }
 }
 
@@ -255,6 +276,7 @@ pub(in crate::set_disk) async fn route_read_versions_stream<S>(
     let mut waiting = senders.iter().filter(|sender| sender.is_some()).count();
     while waiting > 0 {
         let Some(next) = until_deadline(deadline, stream.next()).await else {
+            record_peer_batch_event("timeout");
             return fail_remaining(senders, &DiskError::Timeout);
         };
         match next {
@@ -264,15 +286,23 @@ pub(in crate::set_disk) async fn route_read_versions_stream<S>(
                     .and_then(|index| senders.get_mut(index))
                     .and_then(Option::take);
                 let Some(sender) = sender else {
+                    record_peer_batch_event("protocol_error");
                     return fail_remaining(senders, &DiskError::other("read_versions reply for an unknown or repeated item"));
                 };
                 let _ = sender.send(decode_read_versions_result(result));
                 waiting -= 1;
             }
-            Some(Err(status)) => return fail_remaining(senders, &status.into()),
-            None => return fail_remaining(senders, &DiskError::other("read_versions stream ended before every item")),
+            Some(Err(status)) => {
+                record_peer_batch_event("stream_failed");
+                return fail_remaining(senders, &status.into());
+            }
+            None => {
+                record_peer_batch_event("protocol_error");
+                return fail_remaining(senders, &DiskError::other("read_versions stream ended before every item"));
+            }
         }
     }
+    record_peer_batch_event("completed");
 }
 
 fn fail_remaining(senders: &mut [Option<oneshot::Sender<BatchedReadVersion>>], error: &DiskError) {

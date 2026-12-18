@@ -1345,9 +1345,10 @@ impl NodeService {
         let mut seen_indexes = 0_u32;
         let reads = FuturesUnordered::new();
         for item in request.items {
-            let bit = 1_u32
-                .checked_shl(item.item_index)
-                .filter(|_| (item.item_index as usize) < READ_VERSIONS_MAX_ITEMS)
+            let bit = usize::try_from(item.item_index)
+                .ok()
+                .filter(|index| *index < READ_VERSIONS_MAX_ITEMS)
+                .and_then(|_| 1_u32.checked_shl(item.item_index))
                 .ok_or_else(|| Status::invalid_argument("read_versions item index out of range"))?;
             if seen_indexes & bit != 0 {
                 return Err(Status::invalid_argument("read_versions item indexes must be unique"));
