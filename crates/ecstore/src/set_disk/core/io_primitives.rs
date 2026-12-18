@@ -12089,6 +12089,145 @@ mod tests {
         drop(dirs);
     }
 
+    /// Reads batched per server give the same per-drive answers and the same
+    /// quorum result as per-drive reads, for an existing and a missing key, on
+    /// the early-stop and the full-wait fan-outs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn peer_batched_metadata_reads_match_per_drive_reads() {
+        use crate::set_disk::core::peer_read_batch::test_hooks;
+        use crate::set_disk::metadata::MetadataQuorumFailure;
+        use std::sync::atomic::Ordering;
+        const DISKS: usize = 4;
+        const PARITY: usize = 2;
+        let bucket = "peer-batch-equivalence-bucket";
+        let existing = "objects/peer-batch-existing";
+        let (dirs, disks) = call_counter_local_disks(bucket, DISKS).await;
+        test_hooks::register_local_disks(&disks);
+        install_mapped_metadata_fanout_fileinfo(&disks, bucket, existing).await;
+        temp_env::async_with_vars(
+            [
+                (ENV_RUSTFS_GET_METADATA_EARLY_STOP_ENABLE, Some("true")),
+                (ENV_RUSTFS_GET_METADATA_EARLY_STOP_BOUNDED_FANOUT, Some("true")),
+            ],
+            async {
+                for allow_early_stop in [true, false] {
+                    for (key, exists) in [(existing, true), ("objects/peer-batch-missing", false)] {
+                        let lookup = || {
+                            SetDisks::read_metadata_for_object_lookup(
+                                &disks,
+                                bucket,
+                                key,
+                                "",
+                                true,
+                                false,
+                                allow_early_stop,
+                                PARITY,
+                                false,
+                                true,
+                            )
+                        };
+                        let direct = lookup().await.expect("per-drive fan-out should resolve");
+                        let hook = test_hooks::enable_local_batch(key);
+                        let batched = lookup().await.expect("batched fan-out should resolve");
+                        assert_eq!(hook.state.batches_started.load(Ordering::SeqCst), 1, "one batch per sweep");
+                        drop(hook);
+                        for (direct_slot, batched_slot) in direct.slots.iter().zip(&batched.slots) {
+                            match (&direct_slot.result, &batched_slot.result) {
+                                (Some(Ok(direct)), Some(Ok(batched))) => {
+                                    assert_eq!(direct.version_id, batched.version_id);
+                                    assert_eq!(direct.mod_time, batched.mod_time);
+                                    assert_eq!(direct.erasure.index, batched.erasure.index);
+                                }
+                                (Some(Err(direct)), Some(Err(batched))) => assert_eq!(direct, batched),
+                                // A drive the fan-out stopped waiting for may differ by timing.
+                                (None, _) | (_, None) => {}
+                                (direct, batched) => panic!("per-drive {direct:?} differs from batched {batched:?}"),
+                            }
+                        }
+                        let (direct_parts, direct_errs, _) = direct.into_legacy();
+                        let (batched_parts, batched_errs, _) = batched.into_legacy();
+                        let direct = SetDisks::evaluate_object_quorum(&direct_parts, &direct_errs, PARITY);
+                        let batched = SetDisks::evaluate_object_quorum(&batched_parts, &batched_errs, PARITY);
+                        if exists {
+                            let (Ok(direct), Ok(batched)) = (direct, batched) else {
+                                panic!("both fan-outs should reach the object's quorum");
+                            };
+                            assert_eq!(direct.read_quorum, batched.read_quorum);
+                            assert_eq!(direct.write_quorum, batched.write_quorum);
+                        } else {
+                            for result in [direct, batched] {
+                                assert!(matches!(result, Err(MetadataQuorumFailure::DiskReplies(DiskError::FileNotFound))));
+                            }
+                        }
+                    }
+                }
+            },
+        )
+        .await;
+        drop(dirs);
+    }
+
+    /// A drive that is slow inside the server's batch delays only its own
+    /// item: the fan-out reaches its answer without it, and dropping the
+    /// fan-out's outstanding read resets the stream so the server stops the
+    /// slow item instead of finishing it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_slow_drive_in_a_batch_neither_stalls_the_sweep_nor_outlives_it() {
+        use crate::set_disk::core::peer_read_batch::test_hooks;
+        use std::sync::atomic::Ordering;
+        const DISKS: usize = 4;
+        const PARITY: usize = 2;
+        const SLOW: std::time::Duration = std::time::Duration::from_secs(4);
+        let bucket = "peer-batch-slow-drive-bucket";
+        let existing = "objects/peer-batch-slow-existing";
+        let (dirs, disks) = call_counter_local_disks(bucket, DISKS).await;
+        test_hooks::register_local_disks(&disks);
+        install_mapped_metadata_fanout_fileinfo(&disks, bucket, existing).await;
+        for (key, exists) in [(existing, true), ("objects/peer-batch-slow-missing", false)] {
+            let hook = test_hooks::enable_local_batch(key);
+            let slow_disk = 1;
+            hook.state
+                .delays
+                .lock()
+                .unwrap()
+                .insert(disks[slow_disk].as_ref().expect("disk").endpoint().to_string(), SLOW);
+            let started = std::time::Instant::now();
+            let result = tokio::time::timeout(
+                SLOW / 2,
+                // The full-wait fan-out: one batch carries every drive.
+                SetDisks::read_metadata_for_object_lookup(&disks, bucket, key, "", true, false, false, PARITY, false, true),
+            )
+            .await
+            .expect("the slow drive must not stall the sweep")
+            .expect("metadata fan-out should resolve");
+            assert!(started.elapsed() < SLOW / 2);
+            assert!(result.slots[slow_disk].result.is_none(), "the slow drive is left unanswered");
+            let answered = result.slots.iter().filter(|slot| slot.result.is_some()).count();
+            assert_eq!(answered, DISKS - 1);
+            assert!(
+                result
+                    .slots
+                    .iter()
+                    .filter_map(|slot| slot.result.as_ref())
+                    .all(|answer| answer.is_ok() == exists),
+                "every answered drive agrees: {:?}",
+                result.slots
+            );
+            let state = std::sync::Arc::clone(&hook.state);
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                while state.streams_dropped.load(Ordering::SeqCst) == 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                }
+            })
+            .await
+            .expect("the dropped fan-out must reset the batch stream");
+            assert_eq!(state.items_started.load(Ordering::SeqCst), DISKS);
+            assert_eq!(state.items_finished.load(Ordering::SeqCst), DISKS - 1, "the slow item was stopped");
+            drop(hook);
+        }
+        drop(dirs);
+    }
+
     /// A missing key stops waiting for a hung drive once a strict majority of
     /// the set reports it absent, on the early-stop fan-out (locked HEAD/GET)
     /// and the full-wait fan-out (unlocked pool lookups). The hung drive is

@@ -76,7 +76,8 @@ use rustfs_protos::proto_gen::node_service::{
     ListDirRequest, ListVolumesRequest, MakeVolumeRequest, MakeVolumesRequest,
     PoolMetaNativeRecoveryRequest as PoolMetaNativeRecoveryRpcRequest, PreparePartTransactionRequest, ReadAllRequest,
     ReadAllResponse, ReadMetadataRequest, ReadMultipleRequest, ReadMultipleResponse, ReadPartsRequest, ReadVersionRequest,
-    ReadXlRequest, RecoverDeleteTransactionRequest, RecoverMultipartSourceRequest as RecoverMultipartSourceRpcRequest,
+    ReadVersionsItem, ReadVersionsRequest, ReadVersionsResult, ReadXlRequest, RecoverDeleteTransactionRequest,
+    RecoverMultipartSourceRequest as RecoverMultipartSourceRpcRequest,
     RecoverMultipartSourceResponse as RecoverMultipartSourceRpcResponse, RenameDataBatchItem, RenameDataBatchRequest,
     RenameDataBatchResult, RenameDataRequest, RenameFileRequest, SettlePartTransactionRequest, SnapshotLeaseReleaseRequest,
     SnapshotLeaseRenewRequest, SnapshotLeaseRequest, SnapshotLeaseResponse, StatVolumeRequest, UpdateMetadataRequest,
@@ -1365,6 +1366,56 @@ impl Drop for RenameBatchCallGuard {
             admission.quarantine_after_ambiguity();
         }
     }
+}
+
+/// One drive's outcome from a `ReadVersions` batch, as routed to that drive's
+/// read: the server's reply for the item, or the batch failing before it.
+pub(crate) enum BatchedReadVersion {
+    Reply(Box<Result<FileInfo>>),
+    Unavailable(Error),
+}
+
+/// How long a peer that answered `ReadVersions` with UNIMPLEMENTED stays on the
+/// unary path before batching is tried again (an upgraded peer recovers).
+const READ_VERSIONS_UNSUPPORTED_RETRY: Duration = Duration::from_secs(60);
+
+static READ_VERSIONS_UNSUPPORTED: std::sync::LazyLock<StdMutex<HashMap<String, Instant>>> =
+    std::sync::LazyLock::new(|| StdMutex::new(HashMap::new()));
+
+fn read_versions_unsupported(addr: &str) -> bool {
+    let mut peers = READ_VERSIONS_UNSUPPORTED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if peers.is_empty() {
+        return false;
+    }
+    match peers.get(addr) {
+        Some(since) if since.elapsed() < READ_VERSIONS_UNSUPPORTED_RETRY => true,
+        Some(_) => {
+            peers.remove(addr);
+            false
+        }
+        None => false,
+    }
+}
+
+fn remember_read_versions_unsupported(addr: &str) {
+    READ_VERSIONS_UNSUPPORTED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(addr.to_owned(), Instant::now());
+}
+
+/// Decodes one streamed `ReadVersions` item exactly as the unary reply is
+/// decoded: a reported drive error maps to that error, and a returned
+/// `FileInfo` must decode from MessagePack and pass the same validation.
+pub(crate) fn decode_read_versions_result(result: ReadVersionsResult) -> Result<FileInfo> {
+    if !result.success {
+        return Err(result.error.unwrap_or_default().into());
+    }
+    let file_info = decode_msgpack_or_json::<FileInfo>(&result.file_info_bin, "", "FileInfo")?;
+    validate_decoded_file_info(&file_info)?;
+    Ok(file_info)
 }
 
 pub(crate) struct RenameBatchClientItem<'a> {
@@ -5042,6 +5093,277 @@ impl RemoteDisk {
         Ok(guard.into_stream(response.into_inner(), expected_mask, post_dispatch_deadline))
     }
 
+    /// The unary `read_version` RPC with an explicit time budget, shared by the
+    /// trait method and by batched reads that fall back after their batch failed.
+    async fn read_version_with_timeout(
+        &self,
+        volume: &str,
+        path: &str,
+        version_id: &str,
+        opts: &ReadOptions,
+        timeout_duration: Duration,
+    ) -> Result<FileInfo> {
+        trace!(
+            event = EVENT_REMOTE_DISK_RPC,
+            component = LOG_COMPONENT_ECSTORE,
+            subsystem = LOG_SUBSYSTEM_REMOTE_DISK,
+            endpoint = %self.endpoint,
+            volume,
+            path,
+            version_id,
+            op = "read_version",
+            state = "started",
+            "Remote disk RPC started"
+        );
+        let read_version_attribution_enabled = rustfs_io_metrics::get_stage_metrics_enabled();
+        let encode_started = read_version_stage_timer(read_version_attribution_enabled);
+        let encoding = encode_read_version_options(opts)?;
+        record_read_version_stage(INTERNODE_STAGE_READ_VERSION_REQUEST_ENCODE, encode_started);
+
+        // Idempotent version read: eligible for the bounded transient-network retry so a single
+        // reset-by-peer during the read-after-write window does not erode the metadata read
+        // quorum (see issue #2761). The request payload is rebuilt (cloned) per attempt so the
+        // operation closure stays re-invocable (`Fn`).
+        self.execute_read_with_retry(
+            "read_version",
+            || async {
+                let mut uuid_buffer = Uuid::encode_buffer();
+                let disk = self.disk_ref_with_buffer(&mut uuid_buffer).await;
+                let (mut client, mut policy) = self.get_client_with_msgpack_policy(MsgpackPayload::Metadata).await?;
+                let mut retried_dual_write = false;
+                let response = loop {
+                    let opts_str = if policy.omit_eligible_json() {
+                        String::new()
+                    } else {
+                        encoding.json.clone()
+                    };
+                    let request_payload_bytes = read_version_attribution_enabled.then(|| {
+                        disk.len()
+                            .saturating_add(volume.len())
+                            .saturating_add(path.len())
+                            .saturating_add(version_id.len())
+                            .saturating_add(opts_str.len())
+                            .saturating_add(encoding.msgpack.len())
+                    });
+                    let mut request = Request::new(ReadVersionRequest {
+                        disk: disk.as_ref().to_owned(),
+                        volume: volume.to_string(),
+                        path: path.to_string(),
+                        version_id: version_id.to_string(),
+                        opts: opts_str,
+                        opts_bin: encoding.msgpack.clone(),
+                    });
+                    policy.guard_request(&mut request);
+                    crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_read_version_request(opts);
+                    if let Some(request_payload_bytes) = request_payload_bytes {
+                        crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_read_version_sent_bytes(
+                            request_payload_bytes,
+                        );
+                    }
+                    let rpc_started = read_version_stage_timer(read_version_attribution_enabled);
+                    match client.read_version(request).await {
+                        Ok(response) => {
+                            record_read_version_stage(INTERNODE_STAGE_READ_VERSION_RPC_ROUNDTRIP, rpc_started);
+                            break response.into_inner();
+                        }
+                        Err(_) if !retried_dual_write && policy.retry_dual_write_after_local_rejection() => {
+                            record_read_version_stage(INTERNODE_STAGE_READ_VERSION_RPC_ROUNDTRIP, rpc_started);
+                            retried_dual_write = true;
+                        }
+                        Err(err) => {
+                            record_read_version_stage(INTERNODE_STAGE_READ_VERSION_RPC_ROUNDTRIP, rpc_started);
+                            crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_read_version_error(
+                                crate::cluster::rpc::runtime_sources::ReadVersionErrorStage::RpcStatus,
+                            );
+                            return Err(err.into());
+                        }
+                    }
+                };
+
+                if !response.success {
+                    crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_read_version_error(
+                        crate::cluster::rpc::runtime_sources::ReadVersionErrorStage::RemoteResponse,
+                    );
+                    return Err(self.rejected_peer_read(response.error));
+                }
+
+                crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_read_version_recv_bytes(
+                    response.file_info.len().saturating_add(response.file_info_bin.len()),
+                );
+                let decode_started = read_version_stage_timer(read_version_attribution_enabled);
+                let file_info = match decode_msgpack_or_json::<FileInfo>(&response.file_info_bin, &response.file_info, "FileInfo")
+                    .and_then(|file_info| {
+                        validate_decoded_file_info(&file_info)?;
+                        Ok(file_info)
+                    }) {
+                    Ok(file_info) => {
+                        record_read_version_stage(INTERNODE_STAGE_READ_VERSION_RESPONSE_DECODE, decode_started);
+                        file_info
+                    }
+                    Err(err) => {
+                        record_read_version_stage(INTERNODE_STAGE_READ_VERSION_RESPONSE_DECODE, decode_started);
+                        crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_read_version_error(
+                            crate::cluster::rpc::runtime_sources::ReadVersionErrorStage::ResponseDecode,
+                        );
+                        return Err(err);
+                    }
+                };
+
+                Ok(file_info)
+            },
+            timeout_duration,
+        )
+        .await
+    }
+
+    /// Whether this drive's reads may join a per-server `ReadVersions` batch.
+    /// Drives the unary path would short-circuit (faulty drive, degraded or
+    /// offline peer) and peers known to lack the RPC stay on the unary path,
+    /// which owns those fast-fail decisions.
+    pub(crate) fn read_versions_batch_eligible(&self) -> bool {
+        !self.health.is_faulty()
+            && !self.peer_health.is_degraded()
+            && self.offline_bypass_error().is_none()
+            && !read_versions_unsupported(&self.addr)
+    }
+
+    pub(crate) async fn read_versions_disk_ref(&self) -> String {
+        self.disk_ref().await
+    }
+
+    /// Starts one `ReadVersions` call to this drive's server. The items may name
+    /// any drives of that server. The returned stream yields each item's result
+    /// as the server completes it; dropping the stream resets the call, which
+    /// stops the server's outstanding reads. A peer without the RPC returns
+    /// `UnsupportedDisk` and is remembered for a while so later sweeps go unary.
+    pub(crate) async fn start_read_versions(
+        &self,
+        items: Vec<ReadVersionsItem>,
+        opts: &ReadOptions,
+    ) -> Result<Streaming<ReadVersionsResult>> {
+        if let Some(error) = self.offline_bypass_error() {
+            return Err(error);
+        }
+        let encoding = encode_read_version_options(opts)?;
+        let mut client = node_service_time_out_client_for_class(
+            &self.addr,
+            TonicInterceptor::Signature(gen_tonic_signature_interceptor()),
+            ChannelClass::Control,
+        )
+        .await
+        .map_err(|err| Error::RemoteClientUnavailable(err.to_string()))?;
+        let request = Request::new(ReadVersionsRequest {
+            items,
+            opts_bin: encoding.msgpack.clone(),
+        });
+        match client.read_versions(request).await {
+            Ok(response) => Ok(response.into_inner()),
+            Err(status) if status.code() == Code::Unimplemented => {
+                remember_read_versions_unsupported(&self.addr);
+                Err(DiskError::UnsupportedDisk)
+            }
+            Err(status) => Err(status.into()),
+        }
+    }
+
+    /// Completes one drive's item of a `ReadVersions` batch with the same
+    /// per-drive accounting the unary `read_version` applies: its own metadata
+    /// timeout, latency and timeout records, and faulty/offline tracking for this
+    /// drive only. When the batch failed before this item answered, the item
+    /// falls back to the unary RPC with the rest of its budget, so a broken batch
+    /// never leaves an item worse off than a unary read.
+    pub(crate) async fn read_version_from_batch<F>(
+        &self,
+        batched: F,
+        volume: &str,
+        path: &str,
+        version_id: &str,
+        opts: &ReadOptions,
+    ) -> Result<FileInfo>
+    where
+        F: std::future::Future<Output = BatchedReadVersion>,
+    {
+        const OP: &str = "read_version";
+        let budget = get_drive_metadata_timeout();
+        let started = time::Instant::now();
+        if self.health.is_faulty() {
+            return Err(DiskError::FaultyDisk);
+        }
+        let drive_completed_before = self.health.completed_ops();
+        let host_completed_before = self.peer_health.dispatch_progress();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |elapsed| elapsed.as_nanos() as i64);
+        self.health.last_started.store(now, std::sync::atomic::Ordering::Relaxed);
+        let waiting_guard = self.health.waiting_guard();
+        let outcome = if budget.is_zero() {
+            Ok(batched.await)
+        } else {
+            time::timeout(budget, batched).await
+        };
+        match outcome {
+            Ok(BatchedReadVersion::Reply(result)) => {
+                let result = *result;
+                // A streamed item proves the peer answered, whatever the drive said.
+                self.record_peer_reply();
+                if result.is_ok() {
+                    observe_host_read_latency(&self.addr, started.elapsed());
+                } else if result
+                    .as_ref()
+                    .err()
+                    .is_some_and(|err| !err.is_metacache_output_stream_closed() && is_network_like_disk_error(err))
+                {
+                    record_host_slow_read(&self.addr);
+                }
+                self.record_operation_outcome_progress(&result);
+                self.handle_network_like_error(
+                    OP,
+                    budget,
+                    &result,
+                    FailureHealthAction::MarkFailure,
+                    drive_completed_before,
+                    host_completed_before,
+                )
+                .await;
+                result
+            }
+            Ok(BatchedReadVersion::Unavailable(error)) => {
+                drop(waiting_guard);
+                let remaining = if budget.is_zero() {
+                    Duration::ZERO
+                } else {
+                    budget.saturating_sub(started.elapsed())
+                };
+                if matches!(error, DiskError::Timeout) || (!budget.is_zero() && remaining.is_zero()) {
+                    record_host_slow_read(&self.addr);
+                    self.record_timeout(OP, budget);
+                    self.record_operation_timeout_if_stalled(
+                        "operation_timeout",
+                        drive_completed_before,
+                        host_completed_before,
+                        true,
+                    )
+                    .await;
+                    return Err(DiskError::Timeout);
+                }
+                self.read_version_with_timeout(volume, path, version_id, opts, remaining)
+                    .await
+            }
+            Err(_) => {
+                record_host_slow_read(&self.addr);
+                self.record_timeout(OP, budget);
+                self.record_operation_timeout_if_stalled(
+                    "operation_timeout",
+                    drive_completed_before,
+                    host_completed_before,
+                    true,
+                )
+                .await;
+                Err(DiskError::Timeout)
+            }
+        }
+    }
+
     pub(crate) async fn rename_data_borrowed_with_fence(
         &self,
         src_volume: &str,
@@ -6423,117 +6745,8 @@ impl DiskAPI for RemoteDisk {
         version_id: &str,
         opts: &ReadOptions,
     ) -> Result<FileInfo> {
-        trace!(
-            event = EVENT_REMOTE_DISK_RPC,
-            component = LOG_COMPONENT_ECSTORE,
-            subsystem = LOG_SUBSYSTEM_REMOTE_DISK,
-            endpoint = %self.endpoint,
-            volume,
-            path,
-            version_id,
-            op = "read_version",
-            state = "started",
-            "Remote disk RPC started"
-        );
-        let read_version_attribution_enabled = rustfs_io_metrics::get_stage_metrics_enabled();
-        let encode_started = read_version_stage_timer(read_version_attribution_enabled);
-        let encoding = encode_read_version_options(opts)?;
-        record_read_version_stage(INTERNODE_STAGE_READ_VERSION_REQUEST_ENCODE, encode_started);
-
-        // Idempotent version read: eligible for the bounded transient-network retry so a single
-        // reset-by-peer during the read-after-write window does not erode the metadata read
-        // quorum (see issue #2761). The request payload is rebuilt (cloned) per attempt so the
-        // operation closure stays re-invocable (`Fn`).
-        self.execute_read_with_retry(
-            "read_version",
-            || async {
-                let mut uuid_buffer = Uuid::encode_buffer();
-                let disk = self.disk_ref_with_buffer(&mut uuid_buffer).await;
-                let (mut client, mut policy) = self.get_client_with_msgpack_policy(MsgpackPayload::Metadata).await?;
-                let mut retried_dual_write = false;
-                let response = loop {
-                    let opts_str = if policy.omit_eligible_json() {
-                        String::new()
-                    } else {
-                        encoding.json.clone()
-                    };
-                    let request_payload_bytes = read_version_attribution_enabled.then(|| {
-                        disk.len()
-                            .saturating_add(volume.len())
-                            .saturating_add(path.len())
-                            .saturating_add(version_id.len())
-                            .saturating_add(opts_str.len())
-                            .saturating_add(encoding.msgpack.len())
-                    });
-                    let mut request = Request::new(ReadVersionRequest {
-                        disk: disk.as_ref().to_owned(),
-                        volume: volume.to_string(),
-                        path: path.to_string(),
-                        version_id: version_id.to_string(),
-                        opts: opts_str,
-                        opts_bin: encoding.msgpack.clone(),
-                    });
-                    policy.guard_request(&mut request);
-                    crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_read_version_request(opts);
-                    if let Some(request_payload_bytes) = request_payload_bytes {
-                        crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_read_version_sent_bytes(
-                            request_payload_bytes,
-                        );
-                    }
-                    let rpc_started = read_version_stage_timer(read_version_attribution_enabled);
-                    match client.read_version(request).await {
-                        Ok(response) => {
-                            record_read_version_stage(INTERNODE_STAGE_READ_VERSION_RPC_ROUNDTRIP, rpc_started);
-                            break response.into_inner();
-                        }
-                        Err(_) if !retried_dual_write && policy.retry_dual_write_after_local_rejection() => {
-                            record_read_version_stage(INTERNODE_STAGE_READ_VERSION_RPC_ROUNDTRIP, rpc_started);
-                            retried_dual_write = true;
-                        }
-                        Err(err) => {
-                            record_read_version_stage(INTERNODE_STAGE_READ_VERSION_RPC_ROUNDTRIP, rpc_started);
-                            crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_read_version_error(
-                                crate::cluster::rpc::runtime_sources::ReadVersionErrorStage::RpcStatus,
-                            );
-                            return Err(err.into());
-                        }
-                    }
-                };
-
-                if !response.success {
-                    crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_read_version_error(
-                        crate::cluster::rpc::runtime_sources::ReadVersionErrorStage::RemoteResponse,
-                    );
-                    return Err(self.rejected_peer_read(response.error));
-                }
-
-                crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_read_version_recv_bytes(
-                    response.file_info.len().saturating_add(response.file_info_bin.len()),
-                );
-                let decode_started = read_version_stage_timer(read_version_attribution_enabled);
-                let file_info = match decode_msgpack_or_json::<FileInfo>(&response.file_info_bin, &response.file_info, "FileInfo")
-                    .and_then(|file_info| {
-                        validate_decoded_file_info(&file_info)?;
-                        Ok(file_info)
-                    }) {
-                    Ok(file_info) => {
-                        record_read_version_stage(INTERNODE_STAGE_READ_VERSION_RESPONSE_DECODE, decode_started);
-                        file_info
-                    }
-                    Err(err) => {
-                        record_read_version_stage(INTERNODE_STAGE_READ_VERSION_RESPONSE_DECODE, decode_started);
-                        crate::cluster::rpc::runtime_sources::record_remote_disk_grpc_read_version_error(
-                            crate::cluster::rpc::runtime_sources::ReadVersionErrorStage::ResponseDecode,
-                        );
-                        return Err(err);
-                    }
-                };
-
-                Ok(file_info)
-            },
-            get_drive_metadata_timeout(),
-        )
-        .await
+        self.read_version_with_timeout(volume, path, version_id, opts, get_drive_metadata_timeout())
+            .await
     }
 
     #[tracing::instrument(level = "trace", skip_all)]

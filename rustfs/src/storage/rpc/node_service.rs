@@ -2282,6 +2282,11 @@ impl Node for NodeService {
         self.handle_batch_read_version(request).await
     }
 
+    type ReadVersionsStream = ResponseStream<ReadVersionsResult>;
+    async fn read_versions(&self, request: Request<ReadVersionsRequest>) -> Result<Response<Self::ReadVersionsStream>, Status> {
+        self.handle_read_versions(request).await
+    }
+
     async fn read_xl(&self, request: Request<ReadXlRequest>) -> Result<Response<ReadXlResponse>, Status> {
         self.handle_read_xl(request).await
     }

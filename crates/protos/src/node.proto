@@ -570,6 +570,30 @@ message BatchReadVersionResponse {
   repeated bytes batch_read_version_resps_bin = 4;
 }
 
+// One metadata sweep's reads for the drives of one server. Each item names its
+// own drive; the server reads every item in parallel and streams each result as
+// soon as it completes, so a slow drive delays only its own item.
+message ReadVersionsItem {
+  uint32 item_index = 1;
+  string disk = 2;
+  string volume = 3;
+  string path = 4;
+  string version_id = 5;
+}
+
+message ReadVersionsRequest {
+  repeated ReadVersionsItem items = 1;
+  // MessagePack-encoded ReadOptions shared by every item.
+  bytes opts_bin = 2;
+}
+
+message ReadVersionsResult {
+  uint32 item_index = 1;
+  bool success = 2;
+  optional Error error = 3;
+  bytes file_info_bin = 4;
+}
+
 message ReadXLRequest {
   string disk = 1;
   string volume = 2;
@@ -1470,6 +1494,7 @@ service NodeService {
   rpc WriteMetadataAtIncarnation(WriteMetadataRequest) returns (WriteMetadataResponse) {}; // auth-policy: body-bound
   rpc ReadVersion(ReadVersionRequest) returns (ReadVersionResponse) {}; // auth-policy: read-only
   rpc BatchReadVersion(BatchReadVersionRequest) returns (BatchReadVersionResponse) {}; // auth-policy: read-only
+  rpc ReadVersions(ReadVersionsRequest) returns (stream ReadVersionsResult) {}; // auth-policy: read-only
   rpc ReadXL(ReadXLRequest) returns (ReadXLResponse) {}; // auth-policy: read-only
   rpc DeleteVersion(DeleteVersionRequest) returns (DeleteVersionResponse) {}; // auth-policy: body-bound
   rpc DeleteVersionAtIncarnation(DeleteVersionRequest) returns (DeleteVersionResponse) {}; // auth-policy: body-bound

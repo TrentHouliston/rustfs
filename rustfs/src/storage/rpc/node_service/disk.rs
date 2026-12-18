@@ -314,6 +314,27 @@ fn encode_file_info_msgpack(value: &FileInfo) -> std::result::Result<Vec<u8>, Di
     encode_msgpack_with_capacity(value, "FileInfo", FILE_INFO_MSGPACK_ENCODE_CAPACITY_HINT)
 }
 
+/// Upper bound on items in one `ReadVersions` call: one per drive of the
+/// widest erasure set, with headroom.
+const READ_VERSIONS_MAX_ITEMS: usize = 32;
+
+fn read_versions_result(item_index: u32, result: std::result::Result<FileInfo, DiskError>) -> ReadVersionsResult {
+    match result.and_then(|file_info| encode_file_info_msgpack(&file_info)) {
+        Ok(file_info_bin) => ReadVersionsResult {
+            item_index,
+            success: true,
+            error: None,
+            file_info_bin: file_info_bin.into(),
+        },
+        Err(error) => ReadVersionsResult {
+            item_index,
+            success: false,
+            error: Some(error.into()),
+            file_info_bin: Bytes::new(),
+        },
+    }
+}
+
 fn encode_delete_versions_errors(disk_errors: Vec<Option<DiskError>>) -> (Vec<String>, Vec<Error>) {
     let mut errors = Vec::with_capacity(disk_errors.len());
     let mut item_errors = Vec::with_capacity(disk_errors.len());
@@ -1299,6 +1320,62 @@ impl NodeService {
                 error: Some(DiskError::other("cannot find disk".to_string()).into()),
             }))
         }
+    }
+
+    /// Reads one metadata sweep's items for several local drives and streams
+    /// each result as soon as its drive answers, in completion order. Every item
+    /// runs on its drive's ordinary `read_version` path, so drive timeouts and
+    /// health tracking are unchanged and one slow drive delays only its own item.
+    /// The response stream owns the reads: when the caller resets the stream,
+    /// tonic drops it and every item that has not finished stops.
+    pub(super) async fn handle_read_versions(
+        &self,
+        request: Request<ReadVersionsRequest>,
+    ) -> Result<Response<super::ResponseStream<ReadVersionsResult>>, Status> {
+        #[cfg(feature = "e2e-test-hooks")]
+        let request_id = super::e2e_rpc_delay::request_id(&request);
+        let request = request.into_inner();
+        if request.items.is_empty() || request.items.len() > READ_VERSIONS_MAX_ITEMS {
+            return Err(Status::invalid_argument("read_versions item count must be between 1 and 32"));
+        }
+        let opts = decode_msgpack_or_json::<ReadOptions>(&request.opts_bin, "", "ReadOptions")
+            .map_err(|_| Status::invalid_argument("invalid read_versions ReadOptions"))?;
+        let mut seen_indexes = 0_u32;
+        let reads = FuturesUnordered::new();
+        for item in request.items {
+            let bit = 1_u32
+                .checked_shl(item.item_index)
+                .filter(|_| (item.item_index as usize) < READ_VERSIONS_MAX_ITEMS)
+                .ok_or_else(|| Status::invalid_argument("read_versions item index out of range"))?;
+            if seen_indexes & bit != 0 {
+                return Err(Status::invalid_argument("read_versions item indexes must be unique"));
+            }
+            seen_indexes |= bit;
+            let disk = self.find_disk(&item.disk).await?;
+            #[cfg(feature = "e2e-test-hooks")]
+            let request_id = request_id.clone();
+            reads.push(async move {
+                let result = match disk {
+                    Some(disk) => {
+                        #[cfg(feature = "e2e-test-hooks")]
+                        super::e2e_rpc_delay::disk(
+                            super::e2e_rpc_delay::Method::ReadVersion,
+                            &item.volume,
+                            &item.path,
+                            request_id.as_deref(),
+                        )
+                        .await;
+                        std::panic::AssertUnwindSafe(disk.read_version("", &item.volume, &item.path, &item.version_id, &opts))
+                            .catch_unwind()
+                            .await
+                            .unwrap_or(Err(DiskError::Unexpected))
+                    }
+                    None => Err(DiskError::other("cannot find disk".to_string())),
+                };
+                Ok(read_versions_result(item.item_index, result))
+            });
+        }
+        Ok(Response::new(Box::pin(reads)))
     }
 
     pub(super) async fn handle_read_version(
@@ -3281,6 +3358,60 @@ mod tests {
     use serial_test::serial;
     use tonic::Request;
     use uuid::Uuid;
+
+    /// `ReadVersions` rejects malformed batches before touching any drive, and
+    /// a drive it cannot resolve fails only that item, streamed like any other.
+    #[tokio::test]
+    async fn read_versions_validates_the_batch_and_isolates_item_errors() {
+        use futures_util::StreamExt as _;
+        use rustfs_protos::proto_gen::node_service::{ReadVersionsItem, ReadVersionsRequest};
+
+        let item = |item_index: u32| ReadVersionsItem {
+            item_index,
+            disk: "missing-disk".to_owned(),
+            volume: "bucket".to_owned(),
+            path: "object".to_owned(),
+            version_id: String::new(),
+        };
+        let opts = encode_msgpack(&super::ReadOptions::default(), "ReadOptions").expect("encode ReadOptions");
+        let server = make_server();
+        let rejected = |items: Vec<ReadVersionsItem>, opts_bin: Vec<u8>| {
+            let server = &server;
+            async move {
+                match server
+                    .handle_read_versions(Request::new(ReadVersionsRequest {
+                        items,
+                        opts_bin: opts_bin.into(),
+                    }))
+                    .await
+                {
+                    Err(status) => status.code(),
+                    Ok(_) => panic!("malformed batch must be rejected"),
+                }
+            }
+        };
+        assert_eq!(rejected(Vec::new(), opts.clone()).await, tonic::Code::InvalidArgument);
+        assert_eq!(rejected((0..33).map(item).collect(), opts.clone()).await, tonic::Code::InvalidArgument);
+        assert_eq!(rejected(vec![item(1), item(1)], opts.clone()).await, tonic::Code::InvalidArgument);
+        assert_eq!(rejected(vec![item(32)], opts.clone()).await, tonic::Code::InvalidArgument);
+        assert_eq!(rejected(vec![item(0)], Vec::new()).await, tonic::Code::InvalidArgument);
+
+        let stream = server
+            .handle_read_versions(Request::new(ReadVersionsRequest {
+                items: vec![item(0), item(5)],
+                opts_bin: opts.into(),
+            }))
+            .await
+            .expect("a well-formed batch is accepted")
+            .into_inner();
+        let mut results: Vec<_> = stream
+            .map(|result| result.expect("items are not transport errors"))
+            .collect()
+            .await;
+        results.sort_by_key(|result| result.item_index);
+        assert_eq!(results.iter().map(|result| result.item_index).collect::<Vec<_>>(), vec![0, 5]);
+        assert!(results.iter().all(|result| !result.success && result.error.is_some()));
+    }
 
     #[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
     struct SamplePayload {

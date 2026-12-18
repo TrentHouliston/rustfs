@@ -21,4 +21,5 @@ pub(crate) mod io_primitives;
 pub(in crate::set_disk) mod metadata_quorum;
 pub(in crate::set_disk) mod metadata_read;
 pub(in crate::set_disk) mod multipart_source;
+pub(in crate::set_disk) mod peer_read_batch;
 pub(crate) mod read_budget;

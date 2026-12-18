@@ -21,6 +21,7 @@ use super::metadata_quorum::{
     MetadataAbsenceTally, MetadataDiskObservation, MetadataQuorumAccumulator, is_metadata_fanout_ignored_error,
     metadata_early_stop_candidate_matches,
 };
+use super::peer_read_batch::plan_peer_read_batches;
 use crate::diagnostics::get::{
     GET_METADATA_EARLY_STOP_REASON_DATA_READ_INLINE_BODY_VERIFY, GET_METADATA_EARLY_STOP_REASON_DATA_READ_INLINE_DELETED,
     GET_METADATA_EARLY_STOP_REASON_DATA_READ_INLINE_GEOMETRY, GET_METADATA_EARLY_STOP_REASON_DATA_READ_INLINE_MISSING_SHARD,
@@ -1225,7 +1226,13 @@ impl SetDisks {
         let diagnostic_context = crate::cluster::rpc::runtime_sources::ReadVersionDiagnosticContext::capture_entry(
             rustfs_io_metrics::internode_metrics::ReadVersionEntrySource::MetadataRead,
         );
+        let all_disks: smallvec::SmallVec<[usize; MAX_ERASURE_SET_DRIVE_COUNT]> = (0..disks.len()).collect();
+        let mut batch_slots = {
+            let (_, bucket, object, version_id) = target.parts();
+            plan_peer_read_batches(disks, &all_disks, bucket, object, version_id, opts).await
+        };
         let futures = disks.iter().enumerate().filter_map(|(disk_index, disk)| {
+            let batch_slot = batch_slots[disk_index].take();
             let Some(disk) = disk.clone() else {
                 let error = DiskError::DiskNotFound;
                 if let Some(observations) = &mut observations {
@@ -1251,16 +1258,21 @@ impl SetDisks {
                         Self::record_metadata_slowtail_fault(object, disk_index);
                         tokio::time::sleep(delay).await;
                     }
-                    let result = read_version_via_coalescer(
-                        disk,
-                        original_bucket,
-                        bucket,
-                        object,
-                        version_id,
-                        &task_opts,
-                        allow_coalescing,
-                    )
-                    .await;
+                    let result = match batch_slot {
+                        Some(batch_slot) => batch_slot.read(&disk, bucket, object, version_id, &task_opts).await,
+                        None => {
+                            read_version_via_coalescer(
+                                disk,
+                                original_bucket,
+                                bucket,
+                                object,
+                                version_id,
+                                &task_opts,
+                                allow_coalescing,
+                            )
+                            .await
+                        }
+                    };
                     let elapsed = response_start.map_or(Duration::ZERO, |start| start.elapsed());
                     (result, elapsed)
                 };
@@ -1514,82 +1526,97 @@ impl SetDisks {
         let diagnostic_context = crate::cluster::rpc::runtime_sources::ReadVersionDiagnosticContext::capture_entry(
             rustfs_io_metrics::internode_metrics::ReadVersionEntrySource::MetadataRead,
         );
-        let spawn_read_version = |join_set: &mut JoinSet<(usize, disk::error::Result<FileInfo>, Duration)>,
-                                  tasks: &mut [Option<(tokio::task::Id, u64)>],
-                                  index: usize,
-                                  disk: Option<DiskStore>| {
-            let host_completed_before = match disk.as_deref() {
-                Some(Disk::Remote(remote)) => remote.host_completed_ops(),
-                _ => 0,
-            };
-            let task_opts = opts;
-            let target = Arc::clone(&target);
-            let slowtail_fault = slowtail_fault.clone();
-            #[cfg(feature = "diagnostic-read-version-caller")]
-            #[allow(clippy::redundant_locals)]
-            let diagnostic_context = diagnostic_context;
-            let task = join_set.spawn(crate::cluster::rpc::with_captured_request_id(async move {
-                let read = async move {
-                    let (original_bucket, bucket, object, version_id) = target.parts();
-                    let response_start = stage_metrics_enabled.then(Instant::now);
-                    let result = if let Some(disk) = disk {
-                        #[cfg(test)]
-                        let _fanout_task_guard = rename_fanout_barrier::task_guard(object);
-                        Self::record_read_version_call(object, index);
-                        #[cfg(test)]
-                        Self::read_version_fanout_barrier(object, index).await;
-                        if let Some(delay) = slowtail_fault.as_ref().and_then(|fault| fault.delay_for_disk(index)) {
-                            Self::record_metadata_slowtail_fault(object, index);
-                            #[cfg(test)]
-                            rename_fanout_barrier::checkpoint(
-                                object,
-                                index,
-                                rename_fanout_barrier::PHASE_METADATA_SLOWTAIL_FAULT,
-                            )
-                            .await;
-                            tokio::time::sleep(delay).await;
-                        }
-                        read_version_via_coalescer(
-                            disk,
-                            original_bucket,
-                            bucket,
-                            object,
-                            version_id,
-                            &task_opts,
-                            allow_coalescing,
-                        )
-                        .await
-                    } else {
-                        Err(DiskError::DiskNotFound)
-                    };
-                    (index, result, response_start.map_or(Duration::ZERO, |s| s.elapsed()))
+        let spawn_read_version =
+            |join_set: &mut JoinSet<(usize, disk::error::Result<FileInfo>, Duration)>,
+             tasks: &mut [Option<(tokio::task::Id, u64)>],
+             index: usize,
+             disk: Option<DiskStore>,
+             batch_slot: Option<super::peer_read_batch::PeerReadBatchSlot>| {
+                let host_completed_before = match disk.as_deref() {
+                    Some(Disk::Remote(remote)) => remote.host_completed_ops(),
+                    _ => 0,
                 };
+                let task_opts = opts;
+                let target = Arc::clone(&target);
+                let slowtail_fault = slowtail_fault.clone();
                 #[cfg(feature = "diagnostic-read-version-caller")]
-                return crate::cluster::rpc::runtime_sources::with_read_version_diagnostic_context(
-                    diagnostic_context,
-                    rustfs_io_metrics::internode_metrics::ReadVersionContextBoundary::EarlyStop,
-                    read,
-                )
-                .await;
-                #[cfg(not(feature = "diagnostic-read-version-caller"))]
-                read.await
-            }));
-            tasks[index] = Some((task.id(), host_completed_before));
-        };
+                #[allow(clippy::redundant_locals)]
+                let diagnostic_context = diagnostic_context;
+                let task = join_set.spawn(crate::cluster::rpc::with_captured_request_id(async move {
+                    let read = async move {
+                        let (original_bucket, bucket, object, version_id) = target.parts();
+                        let response_start = stage_metrics_enabled.then(Instant::now);
+                        let result = if let Some(disk) = disk {
+                            #[cfg(test)]
+                            let _fanout_task_guard = rename_fanout_barrier::task_guard(object);
+                            Self::record_read_version_call(object, index);
+                            #[cfg(test)]
+                            Self::read_version_fanout_barrier(object, index).await;
+                            if let Some(delay) = slowtail_fault.as_ref().and_then(|fault| fault.delay_for_disk(index)) {
+                                Self::record_metadata_slowtail_fault(object, index);
+                                #[cfg(test)]
+                                rename_fanout_barrier::checkpoint(
+                                    object,
+                                    index,
+                                    rename_fanout_barrier::PHASE_METADATA_SLOWTAIL_FAULT,
+                                )
+                                .await;
+                                tokio::time::sleep(delay).await;
+                            }
+                            match batch_slot {
+                                Some(batch_slot) => batch_slot.read(&disk, bucket, object, version_id, &task_opts).await,
+                                None => {
+                                    read_version_via_coalescer(
+                                        disk,
+                                        original_bucket,
+                                        bucket,
+                                        object,
+                                        version_id,
+                                        &task_opts,
+                                        allow_coalescing,
+                                    )
+                                    .await
+                                }
+                            }
+                        } else {
+                            Err(DiskError::DiskNotFound)
+                        };
+                        (index, result, response_start.map_or(Duration::ZERO, |s| s.elapsed()))
+                    };
+                    #[cfg(feature = "diagnostic-read-version-caller")]
+                    return crate::cluster::rpc::runtime_sources::with_read_version_diagnostic_context(
+                        diagnostic_context,
+                        rustfs_io_metrics::internode_metrics::ReadVersionContextBoundary::EarlyStop,
+                        read,
+                    )
+                    .await;
+                    #[cfg(not(feature = "diagnostic-read-version-caller"))]
+                    read.await
+                }));
+                tasks[index] = Some((task.id(), host_completed_before));
+            };
 
+        // Only the initial wave is batched; hedged reads go out alone.
+        let initial_wave: smallvec::SmallVec<[usize; MAX_ERASURE_SET_DRIVE_COUNT]> = if bounded_fanout {
+            let initial_target = accumulator.default_write_quorum().min(disks.len());
+            fanout_order.iter().copied().take(initial_target).collect()
+        } else {
+            (0..disks.len()).collect()
+        };
+        let mut batch_slots = plan_peer_read_batches(disks, &initial_wave, bucket, object, version_id, opts).await;
         if bounded_fanout {
             let initial_target = accumulator.default_write_quorum().min(disks.len());
             while next_fanout_index < initial_target {
                 let disk_index = fanout_order[next_fanout_index];
                 if let Some(disk) = disks.get(disk_index).cloned() {
-                    spawn_read_version(&mut join_set, &mut tasks, disk_index, disk);
+                    spawn_read_version(&mut join_set, &mut tasks, disk_index, disk, batch_slots[disk_index].take());
                     scheduled_count = scheduled_count.saturating_add(1);
                 }
                 next_fanout_index = next_fanout_index.saturating_add(1);
             }
         } else {
             for (index, disk) in disks.iter().cloned().enumerate() {
-                spawn_read_version(&mut join_set, &mut tasks, index, disk);
+                spawn_read_version(&mut join_set, &mut tasks, index, disk, batch_slots[index].take());
                 scheduled_count = scheduled_count.saturating_add(1);
             }
         }
@@ -1660,7 +1687,7 @@ impl SetDisks {
                                         let disk_index = fanout_order[next_fanout_index];
                                         next_fanout_index = next_fanout_index.saturating_add(1);
                                         if let Some(disk) = disks.get(disk_index).cloned() {
-                                            spawn_read_version(&mut join_set, &mut tasks, disk_index, disk);
+                                            spawn_read_version(&mut join_set, &mut tasks, disk_index, disk, None);
                                             scheduled_count = scheduled_count.saturating_add(1);
                                             break;
                                         }
@@ -1679,7 +1706,7 @@ impl SetDisks {
                                         let disk_index = fanout_order[next_fanout_index];
                                         next_fanout_index = next_fanout_index.saturating_add(1);
                                         if let Some(disk) = disks.get(disk_index).cloned() {
-                                            spawn_read_version(&mut join_set, &mut tasks, disk_index, disk);
+                                            spawn_read_version(&mut join_set, &mut tasks, disk_index, disk, None);
                                             scheduled_count = scheduled_count.saturating_add(1);
                                         }
                                     }
@@ -1946,7 +1973,7 @@ impl SetDisks {
             {
                 let disk_index = fanout_order[next_fanout_index];
                 if let Some(disk) = disks.get(disk_index).cloned() {
-                    spawn_read_version(&mut join_set, &mut tasks, disk_index, disk);
+                    spawn_read_version(&mut join_set, &mut tasks, disk_index, disk, None);
                     scheduled_count = scheduled_count.saturating_add(1);
                 }
                 next_fanout_index = next_fanout_index.saturating_add(1);
@@ -1954,7 +1981,7 @@ impl SetDisks {
                 while next_fanout_index < disks.len() {
                     let disk_index = fanout_order[next_fanout_index];
                     if let Some(disk) = disks.get(disk_index).cloned() {
-                        spawn_read_version(&mut join_set, &mut tasks, disk_index, disk);
+                        spawn_read_version(&mut join_set, &mut tasks, disk_index, disk, None);
                         scheduled_count = scheduled_count.saturating_add(1);
                     }
                     next_fanout_index = next_fanout_index.saturating_add(1);
@@ -1966,7 +1993,7 @@ impl SetDisks {
             {
                 let disk_index = fanout_order[next_fanout_index];
                 if let Some(disk) = disks.get(disk_index).cloned() {
-                    spawn_read_version(&mut join_set, &mut tasks, disk_index, disk);
+                    spawn_read_version(&mut join_set, &mut tasks, disk_index, disk, None);
                     scheduled_count = scheduled_count.saturating_add(1);
                 }
                 next_fanout_index = next_fanout_index.saturating_add(1);

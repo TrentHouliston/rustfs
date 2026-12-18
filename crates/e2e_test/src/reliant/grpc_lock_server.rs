@@ -111,6 +111,15 @@ impl NodeService for MinimalLockNodeService {
         Err(Status::unimplemented("MinimalLockNodeService only supports lock RPCs"))
     }
 
+    type ReadVersionsStream = ResponseStream<rustfs_protos::proto_gen::node_service::ReadVersionsResult>;
+
+    async fn read_versions(
+        &self,
+        _request: Request<rustfs_protos::proto_gen::node_service::ReadVersionsRequest>,
+    ) -> Result<Response<Self::ReadVersionsStream>, Status> {
+        Err(Status::unimplemented("MinimalLockNodeService only supports lock RPCs"))
+    }
+
     async fn acquire_snapshot_lease(
         &self,
         _request: Request<SnapshotLeaseRequest>,
