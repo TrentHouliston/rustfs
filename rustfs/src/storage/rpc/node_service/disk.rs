@@ -1327,7 +1327,9 @@ impl NodeService {
     /// runs on its drive's ordinary `read_version` path, so drive timeouts and
     /// health tracking are unchanged and one slow drive delays only its own item.
     /// The response stream owns the reads: when the caller resets the stream,
-    /// tonic drops it and every item that has not finished stops.
+    /// tonic drops it, items not yet started never start and items still
+    /// awaiting their drive are dropped (a blocking read already handed to the
+    /// drive finishes and its result is discarded).
     pub(super) async fn handle_read_versions(
         &self,
         request: Request<ReadVersionsRequest>,

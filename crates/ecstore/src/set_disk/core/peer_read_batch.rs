@@ -108,6 +108,9 @@ impl PeerReadBatchSlot {
             #[cfg(test)]
             _ => match self.outcome().await {
                 BatchedReadVersion::Reply(result) => *result,
+                BatchedReadVersion::Rejected(error) => Err(error),
+                // Mirrors `RemoteDisk::read_version_from_batch`.
+                BatchedReadVersion::Unavailable(DiskError::Timeout) => Err(DiskError::Timeout),
                 BatchedReadVersion::Unavailable(_) => disk.read_version("", bucket, object, version_id, opts).await,
             },
             #[cfg(not(test))]
@@ -207,9 +210,9 @@ async fn batch_disk_ref(disk: &DiskStore) -> String {
 }
 
 async fn drive_peer_read_batch(representative: DiskStore, items: Vec<ReadVersionsItem>, mut senders: Senders, opts: ReadOptions) {
-    let deadline = tokio::time::Instant::now() + get_drive_metadata_timeout();
+    let deadline = batch_deadline(get_drive_metadata_timeout());
     let started = match representative.as_ref() {
-        Disk::Remote(remote) => tokio::time::timeout_at(deadline, remote.start_read_versions(items, &opts))
+        Disk::Remote(remote) => until_deadline(deadline, remote.start_read_versions(items, &opts))
             .await
             .unwrap_or(Err(DiskError::Timeout)),
         #[cfg(test)]
@@ -227,21 +230,32 @@ async fn drive_peer_read_batch(representative: DiskStore, items: Vec<ReadVersion
     }
 }
 
+/// A zero metadata timeout means no timeout, as on the unary path.
+fn batch_deadline(timeout: std::time::Duration) -> Option<tokio::time::Instant> {
+    (!timeout.is_zero()).then(|| tokio::time::Instant::now() + timeout)
+}
+
+async fn until_deadline<F: std::future::Future>(deadline: Option<tokio::time::Instant>, future: F) -> Option<F::Output> {
+    match deadline {
+        Some(deadline) => tokio::time::timeout_at(deadline, future).await.ok(),
+        None => Some(future.await),
+    }
+}
+
 /// Routes each streamed item to the read of the drive it names, as it arrives.
 /// A transport error, a stream that ends early or exceeds `deadline`, or a
 /// response for an unknown or repeated item fails every item still waiting.
 pub(in crate::set_disk) async fn route_read_versions_stream<S>(
     mut stream: S,
     senders: &mut [Option<oneshot::Sender<BatchedReadVersion>>],
-    deadline: tokio::time::Instant,
+    deadline: Option<tokio::time::Instant>,
 ) where
     S: Stream<Item = Result<ReadVersionsResult, tonic::Status>> + Unpin,
 {
     let mut waiting = senders.iter().filter(|sender| sender.is_some()).count();
     while waiting > 0 {
-        let next = match tokio::time::timeout_at(deadline, stream.next()).await {
-            Ok(next) => next,
-            Err(_) => return fail_remaining(senders, &DiskError::Timeout),
+        let Some(next) = until_deadline(deadline, stream.next()).await else {
+            return fail_remaining(senders, &DiskError::Timeout);
         };
         match next {
             Some(Ok(result)) => {
@@ -252,7 +266,7 @@ pub(in crate::set_disk) async fn route_read_versions_stream<S>(
                 let Some(sender) = sender else {
                     return fail_remaining(senders, &DiskError::other("read_versions reply for an unknown or repeated item"));
                 };
-                let _ = sender.send(BatchedReadVersion::Reply(Box::new(decode_read_versions_result(result))));
+                let _ = sender.send(decode_read_versions_result(result));
                 waiting -= 1;
             }
             Some(Err(status)) => return fail_remaining(senders, &status.into()),
@@ -433,12 +447,13 @@ mod tests {
     fn reply(outcome: BatchedReadVersion) -> crate::disk::error::Result<FileInfo> {
         match outcome {
             BatchedReadVersion::Reply(result) => *result,
+            BatchedReadVersion::Rejected(error) => Err(error),
             BatchedReadVersion::Unavailable(error) => panic!("expected a reply, batch failed: {error:?}"),
         }
     }
 
-    fn far_deadline() -> tokio::time::Instant {
-        tokio::time::Instant::now() + Duration::from_secs(30)
+    fn far_deadline() -> Option<tokio::time::Instant> {
+        Some(tokio::time::Instant::now() + Duration::from_secs(30))
     }
 
     /// An item is delivered as soon as the server streams it, while earlier
@@ -529,13 +544,28 @@ mod tests {
         let stream =
             futures::stream::iter(vec![Ok(read_versions_result(0, Ok(file_info("object"))))]).chain(futures::stream::pending());
         let (mut senders, mut receivers) = channels(2);
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        let deadline = Some(tokio::time::Instant::now() + Duration::from_secs(5));
         route_read_versions_stream(Box::pin(stream), &mut senders, deadline).await;
         assert!(reply(receivers.remove(0).await.unwrap()).is_ok());
         assert!(matches!(
             receivers.remove(0).await.unwrap(),
             BatchedReadVersion::Unavailable(DiskError::Timeout)
         ));
+    }
+
+    /// A zero metadata timeout disables the batch deadline, as it disables
+    /// the unary timeout: a slow item is waited for, not failed at once.
+    #[tokio::test(start_paused = true)]
+    async fn a_zero_metadata_timeout_waits_for_slow_items() {
+        assert!(batch_deadline(Duration::ZERO).is_none());
+        assert!(batch_deadline(Duration::from_secs(5)).is_some());
+        let stream = futures::stream::once(async {
+            tokio::time::sleep(Duration::from_secs(3600)).await;
+            Ok(read_versions_result(0, Ok(file_info("object"))))
+        });
+        let (mut senders, mut receivers) = channels(1);
+        route_read_versions_stream(Box::pin(stream), &mut senders, batch_deadline(Duration::ZERO)).await;
+        assert!(reply(receivers.remove(0).await.unwrap()).is_ok());
     }
 
     /// Dropping every read of a batch aborts its driver, which drops the

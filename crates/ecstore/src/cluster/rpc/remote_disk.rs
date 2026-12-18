@@ -1369,9 +1369,11 @@ impl Drop for RenameBatchCallGuard {
 }
 
 /// One drive's outcome from a `ReadVersions` batch, as routed to that drive's
-/// read: the server's reply for the item, or the batch failing before it.
+/// read: the item's decoded `FileInfo` (or its decode failure), the drive error
+/// the server reported for it, or the batch failing before it answered.
 pub(crate) enum BatchedReadVersion {
     Reply(Box<Result<FileInfo>>),
+    Rejected(Error),
     Unavailable(Error),
 }
 
@@ -1382,17 +1384,22 @@ const READ_VERSIONS_UNSUPPORTED_RETRY: Duration = Duration::from_secs(60);
 static READ_VERSIONS_UNSUPPORTED: std::sync::LazyLock<StdMutex<HashMap<String, Instant>>> =
     std::sync::LazyLock::new(|| StdMutex::new(HashMap::new()));
 
+/// Entries in `READ_VERSIONS_UNSUPPORTED`, so sweeps skip the lock while no
+/// peer is marked (every peer serves the RPC).
+static READ_VERSIONS_UNSUPPORTED_PEERS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 fn read_versions_unsupported(addr: &str) -> bool {
+    if READ_VERSIONS_UNSUPPORTED_PEERS.load(Ordering::Acquire) == 0 {
+        return false;
+    }
     let mut peers = READ_VERSIONS_UNSUPPORTED
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
-    if peers.is_empty() {
-        return false;
-    }
     match peers.get(addr) {
         Some(since) if since.elapsed() < READ_VERSIONS_UNSUPPORTED_RETRY => true,
         Some(_) => {
             peers.remove(addr);
+            READ_VERSIONS_UNSUPPORTED_PEERS.store(peers.len(), Ordering::Release);
             false
         }
         None => false,
@@ -1400,22 +1407,25 @@ fn read_versions_unsupported(addr: &str) -> bool {
 }
 
 fn remember_read_versions_unsupported(addr: &str) {
-    READ_VERSIONS_UNSUPPORTED
+    let mut peers = READ_VERSIONS_UNSUPPORTED
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .insert(addr.to_owned(), Instant::now());
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    peers.insert(addr.to_owned(), Instant::now());
+    READ_VERSIONS_UNSUPPORTED_PEERS.store(peers.len(), Ordering::Release);
 }
 
 /// Decodes one streamed `ReadVersions` item exactly as the unary reply is
 /// decoded: a reported drive error maps to that error, and a returned
 /// `FileInfo` must decode from MessagePack and pass the same validation.
-pub(crate) fn decode_read_versions_result(result: ReadVersionsResult) -> Result<FileInfo> {
+pub(crate) fn decode_read_versions_result(result: ReadVersionsResult) -> BatchedReadVersion {
     if !result.success {
-        return Err(result.error.unwrap_or_default().into());
+        return BatchedReadVersion::Rejected(result.error.unwrap_or_default().into());
     }
-    let file_info = decode_msgpack_or_json::<FileInfo>(&result.file_info_bin, "", "FileInfo")?;
-    validate_decoded_file_info(&file_info)?;
-    Ok(file_info)
+    let decoded = decode_msgpack_or_json::<FileInfo>(&result.file_info_bin, "", "FileInfo").and_then(|file_info| {
+        validate_decoded_file_info(&file_info)?;
+        Ok(file_info)
+    });
+    BatchedReadVersion::Reply(Box::new(decoded))
 }
 
 pub(crate) struct RenameBatchClientItem<'a> {
@@ -5301,11 +5311,21 @@ impl RemoteDisk {
         } else {
             time::timeout(budget, batched).await
         };
-        match outcome {
-            Ok(BatchedReadVersion::Reply(result)) => {
-                let result = *result;
-                // A streamed item proves the peer answered, whatever the drive said.
-                self.record_peer_reply();
+        let reply = match outcome {
+            Ok(BatchedReadVersion::Reply(result)) => Ok(*result),
+            // As on the unary path, a refusal proves peer liveness; errors the
+            // outcome accounting below already counts are not recorded twice.
+            Ok(BatchedReadVersion::Rejected(error)) => {
+                if !is_host_rpc_reply_error(&error) {
+                    self.record_peer_reply();
+                }
+                Ok(Err(error))
+            }
+            Ok(BatchedReadVersion::Unavailable(error)) => Err(Some(error)),
+            Err(_) => Err(None),
+        };
+        match reply {
+            Ok(result) => {
                 if result.is_ok() {
                     observe_host_read_latency(&self.addr, started.elapsed());
                 } else if result
@@ -5327,7 +5347,7 @@ impl RemoteDisk {
                 .await;
                 result
             }
-            Ok(BatchedReadVersion::Unavailable(error)) => {
+            Err(Some(error)) => {
                 drop(waiting_guard);
                 let remaining = if budget.is_zero() {
                     Duration::ZERO
@@ -5349,7 +5369,7 @@ impl RemoteDisk {
                 self.read_version_with_timeout(volume, path, version_id, opts, remaining)
                     .await
             }
-            Err(_) => {
+            Err(None) => {
                 record_host_slow_read(&self.addr);
                 self.record_timeout(OP, budget);
                 self.record_operation_timeout_if_stalled(
